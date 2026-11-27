@@ -19,7 +19,7 @@ class NotFittedError(Exception):
 
 class BadStrArgError(Exception):
     def __init__(self, argname, provided, allowed):
-        self.message = '%s is not a valid value for "%s". Must be one of %s' % (provided, argname, allowed)
+        self.message = "'%s' is not a valid value for '%s'. Must be one of %s" % (provided, argname, allowed)
         super().__init__(self.message)
 
 def _check_str_arg(argname, provided, allowed):
@@ -53,8 +53,9 @@ def load(path):
 
 class BaseClass():
     def __init__(self, svd_method='lapack', boot_stat=None, random_state=None):
-        if not isinstance(self, NRM): # svd_method is not applicable to NRMs
-            _check_str_arg('svd_method', svd_method, ('lapack', 'randomized'))
+        if not isinstance(self, NRM): # svd_method is not applicable to NRMs    
+            # _check_str_arg('svd_method', svd_method, ('lapack', 'randomized'))
+            pass
         # Private attributes for tracking whether permutation testing and bootstrap resampling have been done
         self._fitted = False
         self._reset()
@@ -69,16 +70,16 @@ class BaseClass():
         self.data_ = None #: ``numpy.ndarray``: Data used to fit model. Set by :meth:`fit`.
         self.data_sals_ = None #: ``numpy.ndarray``: Right saliences/singular vectors used to compute data scores. Shape (n. observed vars, n. latent vars). Set by :meth:`fit`.
         self.design_sals_ = None #: ``numpy.ndarray``: Left saliences/singular vectors used to compute design scores. Shape (n. design saliences, n.latent variables). Set by :meth:`fit`.
-        self.n_sv_ = None #: ``int``: Number of singular values, i.e., the number of latent variable pairs in the model. Set by :meth:`fit`.
-        self.singular_vals_ = None #: ``numpy.ndarray``:  Singular values from the decomposition of the mean-centred data. Set by :meth:`fit`.
+        self.n_lv_ = None #: ``int``: Number of latent variables in the model. Set by :meth:`fit`.
+        self.singular_vals_ = None #: ``numpy.ndarray``:  Singular values from the singular value decomposition. Set by :meth:`fit`.
         self.variance_explained_ = None #: ``np.ndarray``: Proportion of variance explained by each latent variable pair. Set by :meth:`fit`.
         # Attributes set by permute()
         self.pvals_ = None #: ``numpy.ndarray``: Permutation p values for the latent variable pairs. Set by :meth:`permute`.
         # Attributes set by bootstrap()
         self.boot_stat_ci_ = None #: ``numpy.ndarray``: Confidence interval on stat named by :attr:`boot_stat` derived from bootstrap resampling. CI level is determined by :attr:`confint_level_`. Set by :meth:`bootstrap`.
         self.confint_level_ = None #: ``float``: Level of confidence interval on stat named by :attr:`boot_stat` to derive during bootstrap resampling (e.g., 0.95). Set by :meth:`bootstrap`.
-        self.data_sals_std_ = None #: ``numpy.ndarray``: Standard deviations of data saliences (:attr:`data_sals_`) as estimated during bootstrap resampling. Set by :meth:`bootstrap`.
-        self.data_sals_z_ = None #: ``numpy.ndarray``: Data saliences (:attr:`data_sals_`) divided by their standard deviations (:attr:`data_sals_std_`) as estimated during bootstrap resampling. Set by :meth:`bootstrap`.
+        self.data_sals_std_ = None #: ``numpy.ndarray``: Standard deviations of data saliences (:attr:`data_sals_`) multiplied by singular values (:attr:`sing_vals_`), as estimated during bootstrap resampling. Set by :meth:`bootstrap`.
+        self.data_sals_z_ = None #: ``numpy.ndarray``: Data saliences (:attr:`data_sals_`) multiplied by singular values (:attr:`data_sals_`), divided by the standard deviation of these quantities as estimated during bootstrap resampling. Set by :meth:`bootstrap`.
         self.n_boot_ = None #: ``int``: Number of bootstrap resamples used. Set by :meth:`bootstrap`.
         if boot_stat is None:
             # Fill in with defaults
@@ -110,15 +111,20 @@ class BaseClass():
         self.data_ = data
     def _setup_labels(self, labels, stratify):
         label_frame, label_mat = utils._standardize_labels(labels)
+        if stratify is None:
+            # Assume all labels are for stratification
+            stratify = [True] * len(label_frame.columns)
         # Check that each observation can be uniquely identified
         unique_clusters = np.unique(label_mat, axis=0)
+        if len(unique_clusters) == 1:
+            raise ValueError('Data are not stratified')
         if len(unique_clusters) < len(labels):
             # Need an "obs" column to uniquely identify
             if 'obs' in labels:
                 raise ValueError('Individual observations cannot be uniquely identified under the current data labels. Consider adding a final "obs" column populated by np.arange(num_rows) and not used for stratification')
             else:
-                labels['obs'] = np.arange(len(labels))
-                label_frame, label_mat = utils._standardize_labels(labels)
+                label_frame['obs'] = np.arange(len(labels))
+                label_frame, label_mat = utils._standardize_labels(label_frame)
                 # Re-do stratification
                 stratify.append(False)
         self.label_frame_ = label_frame
@@ -145,7 +151,8 @@ class BaseClass():
                 s = self._svd_func(M, full_matrices=False, compute_uv=False)
         elif self.svd_method == 'randomized':
             u, s, v = self._svd_func(M, n_components=len(M))
-        s[self.rank_:] = 0
+        if self.rank_ is not None:
+            s[self.rank_:] = 0
         if compute_uv:
             out = u, s, v.T
         else:
@@ -155,7 +162,7 @@ class BaseClass():
         # Initial fit and add various attributes
         u, s, v = self._svd(to_factorize)
         self.singular_vals_ = s
-        self.n_sv_ = len(s)
+        self.n_lv_ = len(s)
         self.variance_explained_ = s**2 / sum(s**2)
         self.design_sals_ = u
         self.data_sals_ = v
@@ -171,15 +178,15 @@ class BaseClass():
         Returns
         -------
         :class:`pandas.DataFrame`
-            Data frame with one row per latent variable pair containing the singular value and significance if computed.
-        
+            Data frame with one row per latent variable pair containing the singular value, proportion variance explained, and significance if computed.
+
         Examples
         --------
         >>> df = mod.summary()
         >>> mod.summary().to_csv('summary.csv')
         """
         df = pd.DataFrame({
-            'LV index': range(self.n_sv_),
+            'LV index': range(self.n_lv_),
             'singular value': self.singular_vals_,
             'variance explained': self.variance_explained_})
         if self._perm_done:
@@ -190,7 +197,7 @@ class BaseClass():
         return df
     def flip_signs(self, lv_idx=None):
         """
-        Flips the signs of one or more latent variables, to aid with interpretation.
+        Flips the signs of one or more latent variables (i.e. the signs of the saliences), to aid with interpretation.
 
         Parameters
         ----------
@@ -207,7 +214,7 @@ class BaseClass():
         if not self._fitted:
             raise NotFittedError()
         if lv_idx is None:
-            lv_idx = range(self.n_sv_)
+            lv_idx = range(self.n_lv_)
         self.design_sals_[:, lv_idx] *= -1
         self.design_scores_[:, lv_idx] *= -1 # These are just computed once so need to be reversed
         self.data_sals_[:, lv_idx] *= -1
@@ -218,14 +225,14 @@ class BaseClass():
             self.boot_stat_ci_[..., lv_idx] = self.boot_stat_ci_[..., lv_idx][[1, 0], ...]
     def transform(self, data=None, lv_idx=None):
         """
-        Compute data scores, i.e., coordinates of array data in the new basis defined by the latent variables, by multiplying a data array by the data saliences (the :attr:`data_sals_` property)
+        Compute data scores, i.e., coordinates of array data in the new basis defined by the data saliences. This is done by multiplying a data array by the data saliences (the :attr:`data_sals_` property)
 
         Parameters
         ----------
         data : numpy.ndarray, optional
             Data to transform. The default is ``None``, which yields scores for the data on which the model was fit (the :attr:`data_` property).
         lv_idx : indexer, optional
-            Index of latent variable(s) for which to compute scores. Default is None, which computes scores for all latent variables.
+            Index of latent variable(s) for which to compute scores. The default is ``None``, which computes scores for all latent variables.
 
         Returns
         -------
@@ -271,11 +278,16 @@ class BaseClass():
         return df
     def get_design_matrix(self, with_covariates=True):
         """
-        Get design matrix, including any covariates, as a dataframe.
+        Get design matrix, optoinally including any covariates, as a dataframe.
+
+        Parameters
+        ----------
+        with_covariates : bool, optional
+            Specifies whether to include covariates. The default is ``True``.
 
         Returns
         -------
-        pd.DataFrame
+        ``pd.DataFrame``
             Design matrix as a dataframe
         """
         df = self.label_frame_.copy()
@@ -291,7 +303,9 @@ class BaseClass():
         Parameters
         ----------
         lv_idx : indexer, optional
-            Index of latent variable(s) for which to include design and data scores. The default is None, which includes scores for all latent variables.
+            Index of latent variable(s) for which to include design and data scores. The default is ``None``, which includes scores for all latent variables.
+        with_covariates : bool, optional
+            Specifies whether to include covariates in the output. The default is ``True``.
 
         Returns
         -------
@@ -309,7 +323,7 @@ class BaseClass():
         if not self._fitted:
             raise NotFittedError()
         if lv_idx is None:
-            lv_idx = list(range(self.n_sv_))
+            lv_idx = list(range(self.n_lv_))
         else:
             try:
                 len(lv_idx)
@@ -326,31 +340,35 @@ class BaseClass():
         df = pd.concat(lv_subdfs)
         df = df.reset_index(drop=True)
         return df
-    def permute(self, n_perm=5000, method='simultaneous', return_null_dist=True, n_jobs=1, print_prog=True):
+    def permute(self, n_perm=5000, return_null_dist=True, n_jobs=1, print_prog=True):
         """
         Perform permutation testing to assess the significance of the latent variables. p values become available after running this method through the :attr:`pvals_` property.
 
         Parameters
         ----------
         n_perm : int, optional
-            Number of permutations t operform. The default is 5000.
+            Number of permutations t operform. The default is ``5000``.
         return_null_dist : bool, optional
-            If ``True``, permutation samples will be returned as a 2D (n. perms, n. latent vars) array. Default is ``True``.
+            If ``True``, permutation samples will be returned as a 2D (n. perms, n. latent vars) array. The default is ``True``.
         n_jobs : int, optional
-            Number of parallel jobs to deploy to compute permutations. -1 automatically deploys the maximum number of jobs. The default is 1.
+            Number of parallel jobs to deploy to compute permutations. -1 automatically deploys the maximum number of jobs. The default is ``1``.
         print_prog : bool, optional
-            Specifies whether to display a progress bar. Default is ``True``.
+            Specifies whether to display a progress bar. The default is ``True``.
 
         Returns
         -------
         null_dist : numpy.ndarray
-            2D array containing null distribution of singular values, where each row is a different permutation and each columns is a different singular value.
+            2D array containing null distribution of singular values, where each row is a different permutation and each column is a different singular value.
 
         Examples
         --------
         >>> mod.permute(n_perm=1000, n_jobs=-1)
         >>> print(mod.pvals_)
         """
+        
+        # Plan is to move this into the arguments
+        method = 'simultaneous'
+        
         if not self._fitted:
             raise NotFittedError()
         if n_perm < 1:
@@ -366,7 +384,7 @@ class BaseClass():
         if method == 'deflate':
             raise NotImplementedError()
             """
-            pvals = np.nan*np.array([0]*self.n_sv_)
+            pvals = np.nan*np.array([0]*self.n_lv_)
             for component in range(self.rank_):
                 self._set_data_to_permute(method, component)
                 perm_singvals = get_perm_singvals(perms, desc='Permuting comp. %s' % component)
@@ -391,13 +409,26 @@ class BaseClass():
             )
             '''
             null_dist = np.stack(perm_singvals)
-            pvals = (np.sum(null_dist >= self.singular_vals_, axis=0) + 1) / (n_perm + 1)
+            '''
+            if isinstance(self, KCons):
+                null_dist = null_dist.max(axis=1)
+                pvals = (np.sum(null_dist.reshape((-1, 1)) >= self.singular_vals_.reshape((1, -1)), axis=0) + 1) / (n_perm + 1)
+            else:
+                pvals = (np.sum(null_dist >= self.singular_vals_, axis=0) + 1) / (n_perm + 1)
+            '''
+            pvals = self._compute_pvals(observed=self.singular_vals_,
+                                        null_dist=null_dist)
             # Nullify p vals based on the rank of the matrix being decomposed
-            pvals[self.rank_:] = np.nan
+            if self.rank_ is not None:
+                pvals[self.rank_:] = np.nan
         self.pvals_ = pvals
         self._perm_done = True
         if return_null_dist:
             return null_dist
+    def _compute_pvals(self, observed, null_dist):
+        n_perm = len(null_dist)
+        pvals = (np.sum(null_dist >= observed, axis=0) + 1) / (n_perm + 1)
+        return pvals
     def _get_permutations(self, n_perm, n_jobs, silent):
         ss = np.random.SeedSequence(self.random_state)
         child_sequences = ss.spawn(n_perm)
@@ -443,16 +474,16 @@ class BaseClass():
         ]
         '''
         return perms
-    def bootstrap(self, n_boot=5000, confint_level=0.95, alignment_method='rotate-design-sals', return_boot_stat_dist=True, n_jobs=1, print_prog=True):
+    def bootstrap(self, n_boot=5000, confint_level=0.95, alignment_method='rotate-design-sals', return_boot_stat_dist='tabular-wide', n_jobs=1, print_prog=True):
         """
         Perform (stratified) bootstrap resampling to assess the reliability of the data saliences.
 
         Parameters
         ----------
         n_boot : int, optional
-            Number of bootstrap resamples to compute. The default is 5000.
+            Number of bootstrap resamples to compute. The default is ``5000``.
         confint_level : float, optional
-            The confidence level of the quantile-based confidence intervals to compute. The default is 0.95.
+            The confidence level of the quantile-based confidence intervals to compute. The default is ``0.95``.
         alignment_method : string, optional
             Method to be used for aligning recomputed data saliences with original data saliences. Must be one of:
             
@@ -462,11 +493,11 @@ class BaseClass():
             - ``'flip-data-sals'``: Find the set of sign flips that ensures the inner product of the recomputed and original data saliences are positive, then apply these sign flips to the recomputed data saliences.
             - ``'none'``: Perform no alignment.
         return_boot_stat_dist : bool, optional
-            If ``True``, distribution of ``boot_stat`` from resampling is returned. This is the distribution used to compute quantile-based confidence intervals. Default is ``True``.
+            If ``True``, distribution of ``boot_stat`` from resampling is returned. This is the distribution used to compute quantile-based confidence intervals. The default is ``True``.
         n_jobs : int, optional
-            Number of parallel jobs to deploy to compute permutations. -1 automatically deploys the maximum number of jobs. The default is 1.
+            Number of parallel jobs to deploy to compute permutations. -1 automatically deploys the maximum number of jobs. The default is ``1``.
         print_prog : bool, optional
-            Specifies whether to display a progress bar. Default is ``True``.
+            Specifies whether to display a progress bar. The default is ``True``.
 
         Returns
         -------
@@ -486,6 +517,10 @@ class BaseClass():
         _check_str_arg('alignment_method',
                         alignment_method,
                         ('rotate-design-sals', 'rotate-data-sals', 'flip-design-sals', 'flip-data-sals', 'none'))
+        if return_boot_stat_dist:
+            _check_str_arg('return_boot_stat_dist',
+                            return_boot_stat_dist,
+                            ('array', 'tabular-long', 'tabular-wide', 'tabular-pivot'))
         n_jobs = effective_n_jobs(n_jobs)
         silent = not print_prog
         self.n_boot_ = n_boot
@@ -522,8 +557,32 @@ class BaseClass():
         self.boot_stat_ci_ = np.quantile(boot_stats, [alpha/2, 1 - alpha/2], axis=0)
         self._boot_done = True
         # Return boot stats?
-        if return_boot_stat_dist:
-            return boot_stats
+        if return_boot_stat_dist == 'array':
+            out = boot_stats
+        else:
+            # Construct wide table from with other tabular outputs are computed
+            sub_dfs = []
+            for lv_idx in range(self.n_lv_):
+                df = pd.concat([self.design_sal_labels_.copy().assign(boot_n=boot_n+1) for boot_n in range(n_boot)])
+                df['lv_idx'] = lv_idx
+                df[self.boot_stat] = boot_stats[:, :, lv_idx].flatten()
+                sub_dfs.append(df)
+            long = pd.concat(sub_dfs)
+            if return_boot_stat_dist == 'tabular-long':
+                out = long
+            else:
+                # Pivot long to wide
+                pivot = long.pivot(
+                    index=['boot_n', 'lv_idx'],
+                    columns=self.design_sal_labels_.columns,
+                    values='condwise-scores-centred')
+                if return_boot_stat_dist == 'tabular-pivot':
+                    out = pivot
+                elif return_boot_stat_dist == 'tabular-wide':
+                    # Reset index to more easily select, e.g., a specific lv_idx
+                    wide = pivot.reset_index()
+                    out = wide
+        return out
     def _get_resamples(self, n_boot, min_unique, silent):
         rng = np.random.default_rng(self.random_state)
         resamples = []
@@ -556,7 +615,7 @@ class BaseClass():
         elif method == 'flip-design-sals':
             A = np.sign(np.diag(u.T @ self.design_sals_))
         elif method == 'none':
-            A = np.diag([1]*self.n_sv_)
+            A = np.diag([1]*self.n_lv_)
         aligned = v*s @ A
         return aligned
     def get_boot_stat_frame(self, lv_idx=None, ci='minmax'):
@@ -566,7 +625,7 @@ class BaseClass():
         Parameters
         ----------
         lv_idx : indexer, optional
-            Index of latent variable the dataframe should cover. The default is None, which yields a dataframe covering all latent variables.
+            Index of latent variable the dataframe should cover. The default is ``None``, which yields a dataframe covering all latent variables.
         ci : str, optional
             Specifies how to get confidence interval values. 'minmax' gives the actual minimum and maximum values that define the interval (useful for ggplot); 'len' gives the lengths of the upper and lower portions of the interval (useful for matplotlib).
 
@@ -579,7 +638,7 @@ class BaseClass():
         if not self._fitted:
             raise NotFittedError()
         if lv_idx is None:
-            lv_idx = range(self.n_sv_)
+            lv_idx = range(self.n_lv_)
         elif isinstance(lv_idx, int):
             lv_idx = [lv_idx]
         _check_str_arg('ci', ci, ['minmax', 'len'])
@@ -639,7 +698,7 @@ class BaseClass():
         return yerr
     def copy(self):
         """
-        Create a deep copy.
+        Create a deep copy of the model. This is a shallow wrapper around ``copy.deepcopy()``
 
         Returns
         -------
@@ -649,7 +708,7 @@ class BaseClass():
         return copy.deepcopy(self)
     def save(self, path):
         """
-        Save a model to .xz using the LZMA algorithm. This is a thin wrapper around python's ``lzma`` library.
+        Save a model to .xz using the LZMA algorithm. This is a thin wrapper around Python's ``lzma`` library.
 
         Parameters
         ----------
@@ -671,14 +730,14 @@ class BaseClass():
             pickle.dump(self, f)
     def plot_boot_stat(self, lv_idx, ax=None):
         """
-        Bar plot of bootstrap statistic.
+        Create a bar plot (including quantile-based confidence interval set by :attr:`confint_level_` if bootstrap resampling has been performed) of the statistic specified by :attr:`boot_stat`.
 
         Parameters
         ----------
         lv_idx : int
             Index of latent variable to plot.
         ax : matplotlib.axes.Axes, optional
-            Axes to plot to. The default is None, in which case a new figure is created.
+            Axes to plot to. The default is ``None``, in which case a new figure is created.
 
         Returns
         -------
@@ -714,7 +773,7 @@ class PLSC(BaseClass):
         - ``'lapack'`` (default): use ``numpy.linalg.svd``.
         - ``'randomized'``: use ``sklearn.utils.extmath.randomized_svd``.
     random_state : int, optional
-        Random state of model for reproducible premutation and bootstrap resampling. Passed to ``numpy.random.default_rng`` internally. Default is ``None``.
+        Random state of model for reproducible premutation and bootstrap resampling. Passed to ``numpy.random.default_rng`` internally. The default is ``None``.
     """
     _min_unique = 2 # For resampling
     _has_covariates = True
@@ -744,7 +803,7 @@ class PLSC(BaseClass):
         if any(self.stratify_):
             # Scores must be computed per cond
             # Initialize
-            design_scores = np.zeros((len(self.covariates_), self.n_sv_), dtype=self.design_sals_.dtype)
+            design_scores = np.zeros((len(self.covariates_), self.n_lv_), dtype=self.design_sals_.dtype)
             # Align the observations with the design saliences, level-wise
             design_sal_labels = list(self.design_sal_labels_.itertuples(index=False, name=None))
             stratify_labels = self.label_frame_.iloc[:, self.stratify_]
@@ -910,12 +969,12 @@ class PLSC(BaseClass):
 
 class BDA(BaseClass):
     """
-    Barycentric discriminant analysis model, also known as mean-centred PLS. Used for analyzing condition-wise differences.
+    Barycentric discriminant analysis model, also known as mean-centered PLS. Used for analyzing condition-wise differences.
     
     Parameters
     ----------
     intercept : bool, optional
-        Specifies whether the intercept should be included or subtracted from the model (i.e., for mean-centred PLS). The default is ``False``, which subtracts the intercept.
+        Specifies whether the intercept should be subtracted from the model (i.e., for mean-centered PLS) or included. The default is ``False``, which subtracts the intercept (i.e., performs conventional mean-centered PLS).
     boot_stat : str, optional
         Name of statistic to recompute on each bootstrap resample to get a confidence interval. Must be one of:
 
@@ -927,7 +986,7 @@ class BDA(BaseClass):
         - ``'lapack'`` (default): use ``numpy.linalg.svd``.
         - ``'randomized'``: use ``sklearn.utils.extmath.randomized_svd``.
     random_state : int, optional
-        Random state of model for reproducible premutation and bootstrap resampling. Passed to ``numpy.random.default_rng`` internally. Default is ``None``.
+        Random state of model for reproducible premutation and bootstrap resampling. Passed to ``numpy.random.default_rng`` internally. The default is ``None``.
     """
     _min_unique = 1 # For resampling
     _has_covariates = False
@@ -978,9 +1037,9 @@ class BDA(BaseClass):
         labels : numpy.ndarray | pd.DataFrame
             Data label array or dataframe of shape (n. observations, n. levels) where n. levels refers to the number of levels at which the data are labeled. The hierarchy of labels moves from left to right---i.e., the broadest classifications should be in the leftmost column and the most granular classifications in the rightmost column.
         stratify : numpy.ndarray | list of bool | list of str
-            Iterable of booleans of length n. levels, each specifying whether the corresponding column in ``labels`` is used to stratify the data (``True``) or not (``False``). Alternatively, a list of strings specifying the columns in ``labels`` used to stratify the data.
+            Iterable of booleans of length n. levels, each specifying whether the corresponding column in ``labels`` is used to stratify the observations (``True``) or not (``False``). Alternatively, a list of strings specifying the columns in ``labels`` used to stratify the data.
         effects : str | list of str
-            Specifies the effects to be included in the model by naming columns in ``labels``. E.g. suppose labels included columns "between" and "within". To only examine the interaction between these, specify ``include_effects='between:within'``. To include the main effect of ``between`` and the interaction, specify ``include_effects=['between', 'between:within']``. Default is to include all effects.
+            Specifies the effects to be included in the model by naming columns in ``labels``. E.g. suppose labels included columns "between" and "within". To only examine the interaction between these, specify ``include_effects='between:within'``. To include the main effect of ``between`` and the interaction, specify ``include_effects=['between', 'between:within']``. The default is to include all effects.
         rm_effects : str | list of str
             Specifies the effects to be excluded from the model, using the same syntax as ``include_effects``. Note that ``include_effects`` and ``rm_effects`` cannot both be specified. E.g. to remove the main effect of ``between``, specify ``rm_effects='between'``.
 
@@ -1002,9 +1061,6 @@ class BDA(BaseClass):
         """
         if effects is not None and rm_effects is not None:
             raise ValueError('Only one of include_effects and rm_effects may be specified, not both')
-        if stratify is None:
-            # Assume all labels are for stratification
-            stratify = [True] * len(labels.columns)
         # Compute within-participant stacked correlation matrices
         self._setup_data(data)
         stratify = self._setup_labels(labels, stratify)
@@ -1111,7 +1167,7 @@ class NRM(BaseClass):
         - ``'condwise-scores-centred'`` (default): Mean-centred condition-wise average data (original or resampled) multiplied by :attr:`data_sals_`. This is the what is computed in the original Matlab version of PLS.
         - ``'condwise-scores'``: Condition-wise average data (original or resampled) multiplied by :attr:`data_sals_`. 
     random_state : int, optional
-        Random state of model for reproducible premutation and bootstrap resampling. Passed to ``numpy.random.default_rng`` internally. Default is ``None``.
+        Random state of model for reproducible premutation and bootstrap resampling. Passed to ``numpy.random.default_rng`` internally. The default is ``None``.
     """
     _min_unique = 1 # For resampling
     _has_covariates = False
@@ -1157,7 +1213,7 @@ class NRM(BaseClass):
         norms, sals = self._apply_contrasts(M)
         self.data_sals_ = sals
         self.singular_vals_ = norms
-        self.n_sv_ = len(norms)
+        self.n_lv_ = len(norms)
         self._fitted = True
     def fit(self, data=None, labels=None, stratify=None, contrasts=None, normalize=True):
         """
@@ -1172,9 +1228,9 @@ class NRM(BaseClass):
         stratify : numpy.ndarray | list of bool | list of str
             Iterable of booleans of length n. levels, each specifying whether the corresponding column in ``labels`` is used to stratify the data (``True``) or not (``False``). Alternatively, a list of strings specifying the columns in ``labels`` used to stratify the data.
         contrasts : numpy.ndarray | list | list of lists
-            Array of shape (n. features, n. contrasts), or list of length (n. features), or list of length (n. contrasts) of lists of length (n. features).
+            An array of contrasts of shape (n. design saliences, n. contrasts), a single list of length (n. design saliences) (for a single contrast), or list of contrasts, each one a list of length (n. design saliences).
         normalize : bool
-            Specifies whether the contrasts should be divided by their norm. Default is True.
+            Specifies whether the contrasts should be divided by their norm. The default is ``True``.
         
         Returns
         -------
@@ -1193,7 +1249,7 @@ class NRM(BaseClass):
                                      self.stratify_)
         if not self._include_intercept:
             M = utils.mean_center(M)
-        self.rank_ = np.linalg.matrix_rank(M)
+        self.rank_ = None
         self._initial_contrast(M)
         self.design_scores_ = self._get_design_scores()
         # Compute boot stat
@@ -1260,3 +1316,239 @@ class NRM(BaseClass):
         elif self.boot_stat == 'condwise-scores':
             boot_stat = SM
         return boot_stat, resampled_data_sals
+
+class KCons(BDA):
+    def __init__(self, k=None, stat='singval', *args, **kwargs):
+        self.k = k
+        _check_str_arg('stat',
+                        stat,
+                        ('singval', 'inner-sum', 'inner-mean'))
+        self.stat = stat
+        super().__init__(*args, **kwargs)
+    def _diametrical_cluster(self, X, n_init=1, n_iter=100, normalize=False):
+        # Based loosely on https://doi.org/10.1093/bioinformatics/btg209
+        rng = np.random.default_rng(self.random_state)
+        k = self.k
+        norms = np.linalg.norm(X, axis=0)
+        Xn = X / norms
+        probs = norms / norms.sum()
+        # Initialize best score, labels, and singular values
+        best = (-float('inf'), None, None)
+        for init_n in range(n_init):
+            # Initialize cluster templates
+            template_idx = rng.choice(X.shape[1], k,
+                                      p=probs,
+                                      replace=False)
+            templates = Xn[:, template_idx].copy() / norms[template_idx]
+            labels, old_labels = None, None
+            for iter_n in range(n_iter):
+                # Find nearest template per observation
+                sims = np.abs(templates.T @ X)
+                labels = sims.argmax(axis=0)
+                if old_labels is not None and np.array_equal(labels, old_labels):
+                    # Exit if no change to labels
+                    break
+                else:
+                    # Update labels
+                    old_labels = labels
+                # Compute new templates via cluster-wise SVD
+                for label in range(k):
+                    idx = labels == label
+                    X_cluster = X[:, idx]
+                    if X_cluster.shape[1] == 0: # re-seed empty cluster
+                        template_idx = rng.choice(X.shape[1], 1, p=probs)[0]
+                        templates[:, label] = Xn[:, template_idx].copy()
+                    else:
+                        # Get new singular vector
+                        u, s, v = self._svd(X_cluster, compute_uv=True)
+                        templates[:, label] = u[:, 0]
+            # Compute score for this solution
+            # as sum of similarities to templates
+            sims = np.abs(templates.T @ X)
+            sims_to_templates = sims.max(axis=0)
+            score = np.sum(sims_to_templates**2)
+            if score > best[0]:
+                best = (score, labels, templates)
+        # Re-order outputs for convenience
+        score, labels, templates = best
+        return labels, templates, score
+    def _cluster_decomp(self, M, cluster_labels=None, compute_uv=True):
+        if cluster_labels is None:
+            cluster_labels = self.cluster_labels_
+        u = np.empty((M.shape[0], self.k), dtype=M.dtype)
+        s = np.empty((self.k,), dtype=M.dtype)
+        v = np.zeros((M.shape[1], self.k), dtype=M.dtype)
+        for label in range(self.k):
+            idx = cluster_labels == label
+            M_cluster = M[:, idx]
+            if M_cluster.shape[1] == 0:
+                set_trace()
+            ui, si, vi = self._svd(M_cluster, compute_uv=True)
+            u[:, label] = ui[:, 0]
+            v[idx, label] = vi[:, 0]
+            if self.stat == 'singval':
+                s[label] = si[0]
+            else:
+                sims = np.abs(u[:, label].T @ M_cluster)
+                if self.stat == 'inner-sum':
+                    s[label] = sims.sum()
+                elif self.stat == 'inner-mean':
+                    s[label] = sims.mean()
+        if compute_uv:
+            out = (u, s, v)
+        else:
+            out = s
+        return out
+    def _sort_clusters(self, M, cluster_labels):
+        u, s, v = self._cluster_decomp(M, cluster_labels)
+        # Sort in descending order
+        sort_idx = np.argsort(-s)
+        # Reorder templates
+        u = u[:, sort_idx]
+        # Use to relabel
+        sims = np.abs(u.T @ M)
+        cluster_labels = sims.argmax(axis=0)
+        return cluster_labels
+    def _initial_decomposition(self, M):
+        cluster_labels, _, score = self._diametrical_cluster(M)
+        self.cluster_score_ = score
+        cluster_labels = self._sort_clusters(M, cluster_labels)
+        u, s, v = self._cluster_decomp(M, cluster_labels=cluster_labels)
+        self.cluster_labels_ = cluster_labels
+        self.singular_vals_ = s
+        self.n_lv_ = len(s)
+        self.variance_explained_ = s**2 / sum(s**2)
+        self.design_sals_ = u
+        self.data_sals_ = v
+        self._fitted = True
+    def transform(self, data=None, lv_idx=None):
+        """
+        Compute data scores, i.e., coordinates of array data in the new basis defined by the latent variables, by multiplying a data array by the data saliences (the :attr:`data_sals_` property)
+
+        Parameters
+        ----------
+        data : numpy.ndarray, optional
+            Data to transform. The default is ``None``, which yields scores for the data on which the model was fit (the :attr:`data_` property).
+        lv_idx : indexer, optional
+            Index of latent variable(s) for which to compute scores. The default is ``None``, which computes scores for all latent variables.
+
+        Returns
+        -------
+        data_scores : numpy.ndarray
+            A 2D array of scores where rows correspond to different observations and columns correspond to different latent variables.
+
+        Examples
+        --------
+        >>> scores = mod.transform() # Get scores for data used to fit model
+        >>> scores = mod.transform(new_data) # Get scores for new data
+        """
+        if not self._fitted:
+            raise NotFittedError()
+        if data is None:
+            data = self.data_
+        sals = self.data_sals_
+        set_trace()
+        if lv_idx is not None:
+            lv_idx = range(self.n_lv_)
+        data_scores = np.empty((len(data), len(lv_idx)), dtype=np.float64)
+        for i in lv_idx:
+            sals = sals[lv_idx]
+            idx = self.cluster_labels_ == lv_idx
+            data[lv_idx, :] = data[:, idx]
+        data_scores = data @ sals
+        return data_scores
+    def fit(self, data, labels, stratify=None, effects=None, rm_effects=None):
+        """
+        Fit a KCons model.
+
+        Parameters
+        ----------
+        data : numpy.ndarray
+            Data array of shape (n. observations, n. features).
+        labels : numpy.ndarray | pd.DataFrame
+            Data label array or dataframe of shape (n. observations, n. levels) where n. levels refers to the number of levels at which the data are labeled. The hierarchy of labels moves from left to right---i.e., the broadest classifications should be in the leftmost column and the most granular classifications in the rightmost column.
+        stratify : numpy.ndarray | list of bool | list of str
+            Iterable of booleans of length n. levels, each specifying whether the corresponding column in ``labels`` is used to stratify the data (``True``) or not (``False``). Alternatively, a list of strings specifying the columns in ``labels`` used to stratify the data.
+        effects : str | list of str
+            Specifies the effects to be included in the model by naming columns in ``labels``. E.g. suppose labels included columns "between" and "within". To only examine the interaction between these, specify ``include_effects='between:within'``. To include the main effect of ``between`` and the interaction, specify ``include_effects=['between', 'between:within']``. The default is to include all effects.
+        rm_effects : str | list of str
+            Specifies the effects to be excluded from the model, using the same syntax as ``include_effects``. Note that ``include_effects`` and ``rm_effects`` cannot both be specified. E.g. to remove the main effect of ``between``, specify ``rm_effects='between'``.
+
+        Returns
+        -------
+        self : :class:`BDA`
+            BDA model fit to the data provided.
+        
+        Examples
+        --------
+        >>> # Simulate null data
+        >>> n_var = 10
+        >>> ptptwise_n_trials = [10, 10, 9, 8, 12]
+        >>> data = [np.random.normal(size=(n_trials, n_var)) for n_trials in ptptwise_n_trials]
+        >>> covs = [np.random.normal(size=(n_trials, 1)) for n_trials in ptptwise_n_trials] 
+        >>> # Fit model
+        >>> mod = pyplsc.WPLSC()
+        >>> mod.fit(data=data, covariates=covs, weighted=True)
+        """
+        if effects is not None and rm_effects is not None:
+            raise ValueError('Only one of include_effects and rm_effects may be specified, not both')
+        # Compute within-participant stacked correlation matrices
+        self._setup_data(data)
+        stratify = self._setup_labels(labels, stratify)
+        self._setup_stratification(stratify)
+        self._setup_effects(effects, rm_effects)
+        M = utils.stratified_average(self.data_,
+                                     self.label_mat_,
+                                     self.stratify_,
+                                     self.effects_)
+        if not self._include_intercept:
+            M = utils.mean_center(M)
+        self.rank_ = None
+        self._initial_decomposition(M)
+        self.design_sal_labels_ = self._get_design_sal_labels()
+        self.design_scores_ = self._get_design_scores()
+        '''
+        # Compute boot stat
+        scores = self.transform()
+        SM = utils.stratified_average(scores,
+                                      self.label_mat_,
+                                      self.stratify_,
+                                      self.effects_)
+        if self.boot_stat == 'condwise-scores-centred':
+            self.boot_stat_val_ = utils.mean_center(SM)
+        elif self.boot_stat == 'condwise-scores':
+            self.boot_stat_val_ = SM
+        '''
+        return self
+    def _single_permutation(self, permuted_labels, flips=None, **kwargs):
+        if self._test_intercept:
+            # Find highest unstratify label level
+            flip_level = np.where(~self.stratify_)[0][0]
+            # Flip at highest unstratify level
+            flip_idx = flips[permuted_labels[:, flip_level]]
+            # need to copy so as not to alter original data
+            data = self.data_.copy()
+            # Flip signs
+            # data *= flips
+            # data[flips] *= -1
+            data[flip_idx] *= -1
+        else:
+            # Skip copying to save time
+            data = self.data_
+        M = utils.stratified_average(data,
+                                     permuted_labels,
+                                     self.stratify_)
+        if not self._include_intercept:
+            M = utils.mean_center(M)
+        cluster_labels, *_ = self._diametrical_cluster(M, n_init=1)
+        cluster_labels = self._sort_clusters(M, cluster_labels)
+        s = self._cluster_decomp(M,
+                                 cluster_labels=cluster_labels,
+                                 compute_uv=False)
+        return s
+    def _compute_pvals(self, observed, null_dist):
+        n_perm = len(null_dist)
+        pvals = (np.sum(null_dist >= observed, axis=0) + 1) / (n_perm + 1)
+        # null_dist = null_dist.max(axis=1)
+        # pvals = (np.sum(null_dist.reshape((-1, 1)) >= self.singular_vals_.reshape((1, -1)), axis=0) + 1) / (n_perm + 1)
+        return pvals

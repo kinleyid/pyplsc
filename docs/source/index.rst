@@ -6,7 +6,7 @@
 pyplsc
 ====================
 
-A python implementation of partial least squares correlation (PLSC). For details on this method, see `Krishnan et al. (2011) <https://doi.org/10.1016/j.neuroimage.2010.07.034>`_.
+A python implementation of partial least squares correlation (PLSC), a multivariate statistical analysis method used in neuroscience and other fields. For details on this method, see `Krishnan et al. (2011) <https://doi.org/10.1016/j.neuroimage.2010.07.034>`_. This library is intended as a simple computational engine and does not provide any utilities for handling specific neuroscience data structures. For applying PLSC to M/EEG data, see `mne-plsc <https://mne-plsc.readthedocs.io>`_.
 
 Installation
 ------------
