@@ -492,8 +492,14 @@ class BaseClass():
             - ``'flip-design-sals'``: Find the set of sign flips that ensures the inner product of the recomputed and original design saliences are positive, then apply these sign flips to the recomputed data saliences.
             - ``'flip-data-sals'``: Find the set of sign flips that ensures the inner product of the recomputed and original data saliences are positive, then apply these sign flips to the recomputed data saliences.
             - ``'none'``: Perform no alignment.
-        return_boot_stat_dist : bool, optional
-            If ``True``, distribution of ``boot_stat`` from resampling is returned. This is the distribution used to compute quantile-based confidence intervals. The default is ``True``.
+        return_boot_stat_dist : str, optional
+            Specifies how the bootstrap distribution should be returned. This is the distribution used for estimating quantile-based confidence intervals.
+            
+            - ``'tabular-wide'`` (default): Returns a data frame in wide format, with a different column per condition/covariate and a different row per LV and resample.
+            - ``'tabular-long'``: Returns a data frame in long format with all values of ``boot_stat`` in a single column.
+            - ``'tabular-pivot'``: Returns the pivot table used to compute the wide format from the long format.
+            - ``'array'``: Returns an array of size (n. design sals, n. LVs, n. bootstrap resamples).
+            - ``'none'``: Do not return the distribution.
         n_jobs : int, optional
             Number of parallel jobs to deploy to compute permutations. -1 automatically deploys the maximum number of jobs. The default is ``1``.
         print_prog : bool, optional
@@ -501,8 +507,8 @@ class BaseClass():
 
         Returns
         -------
-        :class:`numpy.ndarray`
-            If `return_boot_dist` is true, returns the bootstrap distribution of the statistic named by :attr:`boot_stat`
+        boot_stat_dist
+            If ``return_boot_dist`` is not ``none``, returns the bootstrap distribution of the statistic named by :attr:`boot_stat` in the format specified by ``return_boot_stat_dist``.
 
         Examples
         --------
@@ -520,7 +526,7 @@ class BaseClass():
         if return_boot_stat_dist:
             _check_str_arg('return_boot_stat_dist',
                             return_boot_stat_dist,
-                            ('array', 'tabular-long', 'tabular-wide', 'tabular-pivot'))
+                            ('none', 'array', 'tabular-long', 'tabular-wide', 'tabular-pivot'))
         n_jobs = effective_n_jobs(n_jobs)
         silent = not print_prog
         self.n_boot_ = n_boot
