@@ -87,7 +87,7 @@ def test_bda_basic(fit_bda):
     df['L_CI'] = df['L_CI'].abs()
     df['U_CI'] = df['U_CI'].abs()
     fit_bda.get_boot_stat_frame(lv_idx=[0, 1])
-    fit_bda.get_design_matrix()
+    fit_bda.get_model_frame()
     f = pyplsc.viz.plot_boot_stat(df, mapping=fit_bda.design_sal_labels_.columns)
     pyplsc.viz.plot_boot_stat(df, ax=f.axes[0],
                               mapping={'row': 'between', 'col': 'within'})
@@ -103,7 +103,7 @@ def test_nrm_basic(fit_nrm):
     assert fit_nrm.design_scores_ is not None
     fit_nrm.get_boot_stat_frame()
     fit_nrm.get_boot_stat_frame(lv_idx=0, ci='len')
-    fit_nrm.get_design_matrix()
+    fit_nrm.get_model_frame()
 
 def test_errors(sample_data):
     data, _, labels, stratify = sample_data
@@ -178,7 +178,7 @@ def test_plsc_basic(fit_plsc):
     fit_plsc.get_boot_stat_frame()
     fit_plsc.get_boot_stat_frame(lv_idx=0)
     fit_plsc.get_boot_stat_frame(lv_idx=[0, 1])
-    fit_plsc.get_design_matrix()
+    fit_plsc.get_model_frame()
 
 def test_svd_methods(sample_data):
     data, _, labels, stratify = sample_data
@@ -215,9 +215,6 @@ def test_alt_boot_stats(sample_data):
     bda = pyplsc.BDA(boot_stat='condwise-scores')
     bda.fit(data=data, labels=labels, stratify=stratify)
     bda.bootstrap(10)
-    plsc = pyplsc.PLSC(boot_stat='condwise-scores')
-    plsc.fit(data=data, covariates=covariates, labels=labels, stratify=stratify)
-    plsc.bootstrap(10)
 
 def test_wplsc_basic(fit_wplsc):
     # Simple testing of model fitting

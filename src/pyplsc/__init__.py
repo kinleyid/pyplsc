@@ -54,7 +54,7 @@ def load(path):
 class BaseClass():
     def __init__(self, svd_method='lapack', boot_stat=None, random_state=None):
         if not isinstance(self, NRM): # svd_method is not applicable to NRMs    
-            # _check_str_arg('svd_method', svd_method, ('lapack', 'randomized'))
+            _check_str_arg('svd_method', svd_method, ('lapack', 'randomized'))
             pass
         # Private attributes for tracking whether permutation testing and bootstrap resampling have been done
         self._fitted = False
@@ -276,9 +276,9 @@ class BaseClass():
             else:
                 raise ValueError('No stratification by condition, and no intercept.')
         return df
-    def get_design_matrix(self, with_covariates=True):
+    def get_model_frame(self, with_covariates=True):
         """
-        Get design matrix, optoinally including any covariates, as a dataframe.
+        Get the model frame containing per-observation labels and optionally including any covariates, as a dataframe.
 
         Parameters
         ----------
@@ -332,7 +332,7 @@ class BaseClass():
         lv_idxs = lv_idx
         lv_subdfs = []
         for lv_idx in lv_idxs:
-            sub_df = self.get_design_matrix(with_covariates=with_covariates)
+            sub_df = self.get_model_frame(with_covariates=with_covariates)
             sub_df['lv_idx'] = lv_idx
             sub_df['design_score'] = self.design_scores_[:, lv_idx]
             sub_df['data_score'] = self.transform(lv_idx=lv_idx)
@@ -560,11 +560,13 @@ class BaseClass():
         if return_boot_stat_dist == 'array':
             out = boot_stats
         else:
-            # Construct wide table from with other tabular outputs are computed
+            # Construct wide table from which other tabular outputs are computed
             sub_dfs = []
             for lv_idx in range(self.n_lv_):
                 df = pd.concat([self.design_sal_labels_.copy().assign(boot_n=boot_n+1) for boot_n in range(n_boot)])
                 df['lv_idx'] = lv_idx
+                if hasattr(self, 'pause'):
+                    set_trace()
                 df[self.boot_stat] = boot_stats[:, :, lv_idx].flatten()
                 sub_dfs.append(df)
             long = pd.concat(sub_dfs)
@@ -572,10 +574,10 @@ class BaseClass():
                 out = long
             else:
                 # Pivot long to wide
-                pivot = long.pivot(
+                pivot = long.pivot_table(
                     index=['boot_n', 'lv_idx'],
-                    columns=self.design_sal_labels_.columns,
-                    values='condwise-scores-centred')
+                    columns=self.design_sal_labels_.columns.to_list(),
+                    values=self.boot_stat)
                 if return_boot_stat_dist == 'tabular-pivot':
                     out = pivot
                 elif return_boot_stat_dist == 'tabular-wide':
@@ -762,11 +764,6 @@ class PLSC(BaseClass):
     
     Parameters
     ----------
-    boot_stat : str, optional
-        Name of statistic to recompute on each bootstrap resample to get a confidence interval. Must be one of:
-
-        - ``'score-covariate-corr'`` (default): Correlations between covariates and data scores (i.e., output of :meth:`transform`), computed within participants and averaged. Covariates and data may be original or resampled but scores are always computed by multiplying data by :attr:`data_sals_` (i.e., the saliences from the initial decomposition). This is the what is computed in the original Matlab version of PLS.
-        - ``'condwise-scores'``: Condition-wise average data (original or resampled) multiplied by :attr:`data_sals_`, computed within participants and averaged. 
     svd_method : str, optional
         Method to use for singular value decomposition. Must be one of:
             
@@ -781,6 +778,10 @@ class PLSC(BaseClass):
     _test_intercept = False
     _permute_labels = False
     _z_transform = True
+    def __init__(self, svd_method='lapack', random_state=None):
+        super().__init__(boot_stat='score-covariate-corr',
+                         svd_method=svd_method,
+                         random_state=random_state)
     def _setup_covariates(self, covariates):
         if isinstance(covariates, pd.DataFrame):
             self.covariate_names_ = covariates.columns
@@ -978,8 +979,8 @@ class BDA(BaseClass):
     boot_stat : str, optional
         Name of statistic to recompute on each bootstrap resample to get a confidence interval. Must be one of:
 
-        - ``'condwise-scores-centred'`` (default): Mean-centred condition-wise average data (original or resampled) multiplied by :attr:`data_sals_`. This is the what is computed in the original Matlab version of PLS.
-        - ``'condwise-scores'``: Condition-wise average data (original or resampled) multiplied by :attr:`data_sals_`. 
+        - ``'condwise-scores-centred'`` (default if ``intercept`` is False): Mean-centred condition-wise average data (original or resampled) multiplied by :attr:`data_sals_`. This is the what is computed in the original Matlab version of PLS.
+        - ``'condwise-scores'`` (default if ``intercept`` is True): Condition-wise average data (original or resampled) multiplied by :attr:`data_sals_`. 
     svd_method : str, optional
         Method to use for singular value decomposition. Must be one of:
             
@@ -992,6 +993,9 @@ class BDA(BaseClass):
     _has_covariates = False
     def __init__(self, svd_method='lapack', boot_stat=None, random_state=None, intercept=False):
         self._include_intercept = self._test_intercept = intercept
+        _check_str_arg('boot_stat',
+                       boot_stat,
+                       (None, 'condwise-scores-centred', 'condwise-scores'))
         super().__init__(svd_method=svd_method, boot_stat=boot_stat, random_state=random_state)
     def _get_design_scores(self):
         if not any(self.stratify_):
