@@ -80,7 +80,7 @@ def test_bda_basic(fit_bda):
     fit_bda.bootstrap(n_boot=2, alignment_method='flip-data-sals')
     fit_bda.bootstrap(n_boot=2, alignment_method='flip-design-sals')
     fit_bda.bootstrap(n_boot=2, alignment_method='rotate-data-sals')
-    fit_bda.bootstrap(n_boot=2, alignment_method='none')
+    fit_bda.bootstrap(n_boot=2, alignment_method='no-svd')
     assert fit_bda.design_scores_ is not None
     fit_bda.get_boot_stat_frame()
     df = fit_bda.get_boot_stat_frame(lv_idx=0, ci='len')
