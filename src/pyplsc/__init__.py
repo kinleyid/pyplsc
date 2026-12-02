@@ -340,7 +340,7 @@ class BaseClass():
         df = pd.concat(lv_subdfs)
         df = df.reset_index(drop=True)
         return df
-    def permute(self, n_perm=5000, return_null_dist=True, n_jobs=1, print_prog=True):
+    def permute(self, n_perm=5000, return_dist='tabular-wide', n_jobs=1, print_prog=True):
         """
         Perform permutation testing to assess the significance of the latent variables. p values become available after running this method through the :attr:`pvals_` property.
 
@@ -348,8 +348,14 @@ class BaseClass():
         ----------
         n_perm : int, optional
             Number of permutations t operform. The default is ``5000``.
-        return_null_dist : bool, optional
+        return_dist : str, optional
             If ``True``, permutation samples will be returned as a 2D (n. perms, n. latent vars) array. The default is ``True``.
+            Specifies how the permutation distributions of the singular values should be returned, if at all. These are the distributions used for computing :attr:`p_vals_`.
+            
+            - ``'tabular-wide'`` (default): Returns a data frame in wide format, with a different column per LV and a different row per permutation.
+            - ``'tabular-long'``: Returns a data frame in long format with all singular values in a single column.
+            - ``'array'``: Returns an array of size (n. permutations, n. LVs).
+            - ``'none'``: Do not return the distribution.
         n_jobs : int, optional
             Number of parallel jobs to deploy to compute permutations. -1 automatically deploys the maximum number of jobs. The default is ``1``.
         print_prog : bool, optional
@@ -357,8 +363,8 @@ class BaseClass():
 
         Returns
         -------
-        null_dist : numpy.ndarray
-            2D array containing null distribution of singular values, where each row is a different permutation and each column is a different singular value.
+        null_dist
+            If ``return_dist`` is not ``'none'``, this is the 
 
         Examples
         --------
@@ -423,8 +429,19 @@ class BaseClass():
                 pvals[self.rank_:] = np.nan
         self.pvals_ = pvals
         self._perm_done = True
-        if return_null_dist:
-            return null_dist
+        if return_dist != 'none':
+            if return_dist == 'array':
+                out = null_dist
+            elif return_dist == 'tabular-wide':
+                out = pd.DataFrame(null_dist,
+                                   columns=['lv_%s' % lv_idx for lv_idx in range(self.n_lv_)])
+                out.insert(0, 'perm_idx', range(n_perm))
+            elif return_dist == 'tabular-long':
+                out = pd.DataFrame({
+                    'perm_idx': np.repeat(range(n_perm), self.n_lv_),
+                    'lv_idx': list(range(self.n_lv_))*n_perm,
+                    'singular_value': null_dist.flatten()})
+            return out
     def _compute_pvals(self, observed, null_dist):
         n_perm = len(null_dist)
         pvals = (np.sum(null_dist >= observed, axis=0) + 1) / (n_perm + 1)
@@ -474,7 +491,7 @@ class BaseClass():
         ]
         '''
         return perms
-    def bootstrap(self, n_boot=5000, confint_level=0.95, alignment_method='rotate-design-sals', return_boot_stat_dist='tabular-wide', n_jobs=1, print_prog=True):
+    def bootstrap(self, n_boot=5000, confint_level=0.95, alignment_method='rotate-design-sals', return_dist='tabular-wide', n_jobs=1, print_prog=True):
         """
         Perform (stratified) bootstrap resampling to assess the reliability of the data saliences.
 
@@ -491,14 +508,15 @@ class BaseClass():
             - ``'rotate-data-sals'``: Find the rotation that solves the orthogonal procrustes problem to align the recomputed and original data saliences, then apply this to the recomputed data saliences.
             - ``'flip-design-sals'``: Find the set of sign flips that ensures the inner product of the recomputed and original design saliences are positive, then apply these sign flips to the recomputed data saliences.
             - ``'flip-data-sals'``: Find the set of sign flips that ensures the inner product of the recomputed and original data saliences are positive, then apply these sign flips to the recomputed data saliences.
-            - ``'none'``: Perform no alignment.
-        return_boot_stat_dist : str, optional
+            - ``'no-alignment'``: Perform no alignment.
+            - ``'no-svd'``: Perform no SVD on the resampled data. Instead, multiply the resampled data by the design saliences.
+        return_dist : str, optional
             Specifies how the bootstrap distribution should be returned. This is the distribution used for estimating quantile-based confidence intervals.
             
             - ``'tabular-wide'`` (default): Returns a data frame in wide format, with a different column per condition/covariate and a different row per LV and resample.
             - ``'tabular-long'``: Returns a data frame in long format with all values of ``boot_stat`` in a single column.
             - ``'tabular-pivot'``: Returns the pivot table used to compute the wide format from the long format.
-            - ``'array'``: Returns an array of size (n. design sals, n. LVs, n. bootstrap resamples).
+            - ``'array'``: Returns an array of size (n. bootstrap resamples, n. design sals, n. LVs).
             - ``'none'``: Do not return the distribution.
         n_jobs : int, optional
             Number of parallel jobs to deploy to compute permutations. -1 automatically deploys the maximum number of jobs. The default is ``1``.
@@ -507,8 +525,8 @@ class BaseClass():
 
         Returns
         -------
-        boot_stat_dist
-            If ``return_boot_dist`` is not ``none``, returns the bootstrap distribution of the statistic named by :attr:`boot_stat` in the format specified by ``return_boot_stat_dist``.
+        dist
+            If ``return_dist`` is not ``none``, returns the bootstrap distribution of the statistic named by :attr:`boot_stat` in the format specified by ``return_dist``.
 
         Examples
         --------
@@ -522,10 +540,10 @@ class BaseClass():
             raise ValueError('n_boot must be a positive integer')
         _check_str_arg('alignment_method',
                         alignment_method,
-                        ('rotate-design-sals', 'rotate-data-sals', 'flip-design-sals', 'flip-data-sals', 'none'))
-        if return_boot_stat_dist:
-            _check_str_arg('return_boot_stat_dist',
-                            return_boot_stat_dist,
+                        ('rotate-design-sals', 'rotate-data-sals', 'flip-design-sals', 'flip-data-sals', 'no-alignment', 'no-svd'))
+        if return_dist:
+            _check_str_arg('return_dist',
+                            return_dist,
                             ('none', 'array', 'tabular-long', 'tabular-wide', 'tabular-pivot'))
         n_jobs = effective_n_jobs(n_jobs)
         silent = not print_prog
@@ -563,30 +581,31 @@ class BaseClass():
         self.boot_stat_ci_ = np.quantile(boot_stats, [alpha/2, 1 - alpha/2], axis=0)
         self._boot_done = True
         # Return boot stats?
-        if return_boot_stat_dist == 'array':
+        out = None
+        if return_dist == 'array':
             out = boot_stats
         else:
-            # Construct wide table from which other tabular outputs are computed
+            # Construct long table from which other tabular outputs are computed
             sub_dfs = []
             for lv_idx in range(self.n_lv_):
-                df = pd.concat([self.design_sal_labels_.copy().assign(boot_n=boot_n+1) for boot_n in range(n_boot)])
+                df = pd.concat([self.design_sal_labels_]*n_boot)
+                df.insert(0, 'boot_idx', np.repeat(np.arange(n_boot), len(self.design_sal_labels_)))
+                # df = pd.concat([self.design_sal_labels_.copy().assign(boot_idx=boot_idx) for boot_idx in range(n_boot)])
                 df['lv_idx'] = lv_idx
-                if hasattr(self, 'pause'):
-                    set_trace()
                 df[self.boot_stat] = boot_stats[:, :, lv_idx].flatten()
                 sub_dfs.append(df)
             long = pd.concat(sub_dfs)
-            if return_boot_stat_dist == 'tabular-long':
+            if return_dist == 'tabular-long':
                 out = long
             else:
                 # Pivot long to wide
                 pivot = long.pivot_table(
-                    index=['boot_n', 'lv_idx'],
+                    index=['boot_idx', 'lv_idx'],
                     columns=self.design_sal_labels_.columns.to_list(),
                     values=self.boot_stat)
-                if return_boot_stat_dist == 'tabular-pivot':
+                if return_dist == 'tabular-pivot':
                     out = pivot
-                elif return_boot_stat_dist == 'tabular-wide':
+                elif return_dist == 'tabular-wide':
                     # Reset index to more easily select, e.g., a specific lv_idx
                     wide = pivot.reset_index()
                     out = wide
@@ -612,6 +631,15 @@ class BaseClass():
                         break
             resamples.append(resample)
         return resamples        
+    def _get_resampled_scaled_data_sals(self, to_factorize, method):
+        if method == 'no-svd':
+            # Compute V S = X^T U
+            out = to_factorize.T @ self.design_sals_
+        else:
+            # Compute resampled SVD
+            u, s, v = self._svd(to_factorize, compute_uv=True)
+            out = self._align(u, s, v, method)
+        return out
     def _align(self, u, s, v, method):
         from scipy.linalg import orthogonal_procrustes
         if method == 'rotate-data-sals':
@@ -622,7 +650,7 @@ class BaseClass():
             A = np.sign(np.diag(v.T @ self.data_sals_))
         elif method == 'flip-design-sals':
             A = np.sign(np.diag(u.T @ self.design_sals_))
-        elif method == 'none':
+        elif method == 'no-align':
             A = np.diag([1]*self.n_lv_)
         aligned = v*s @ A
         return aligned
@@ -960,18 +988,19 @@ class PLSC(BaseClass):
                                    labels=resampled_label_mat_,
                                    stratify=self.stratify_,
                                    z_transform=self._z_transform)
-        u, s, v = self._svd(R)
-        resampled_data_sals = self._align(u, s, v, method=alignment_method)
-        scores = self.transform(resampled_data)
+        resampled_data_sals = self._get_resampled_scaled_data_sals(R, alignment_method)
         if self.boot_stat == 'score-covariate-corr':
-            boot_stat = utils.stratified_corrs(scores,
-                                               resampled_covs,
-                                               resampled_label_mat_,
-                                               self.stratify_)
-        elif self.boot_stat == 'condwise-scores':
-            boot_stat = utils.stratified_average(scores,
-                                                 resampled_label_mat_,
-                                                 self.stratify_)
+            boot_stat = R @ self.data_sals_
+        else:
+            scores = self.transform(resampled_data)
+            condwise_scores = utils.stratified_average(scores,
+                                                       resampled_label_mat_,
+                                                       self.stratify_)
+            if self.boot_stat == 'condwise-scores':
+                boot_stat = condwise_scores
+            elif self.boot_stat == 'condwise-scores-centred':
+                boot_stat = utils.mean_center(condwise_scores)
+                
         return boot_stat, resampled_data_sals
 
 class BDA(BaseClass):
@@ -1150,19 +1179,16 @@ class BDA(BaseClass):
                                      resampled_label_mat_,
                                      self.stratify_,
                                      self.effects_)
+        if self.boot_stat == 'condwise-scores':
+            boot_stat = M @ self.data_sals_
         if not self._include_intercept:
             M = utils.mean_center(M)
-        u, s, v = self._svd(M)
-        resampled_data_sals = self._align(u, s, v, method=alignment_method)
-        scores = self.transform(resampled_data)
-        SM = utils.stratified_average(scores,
-                                      resampled_label_mat_,
-                                      self.stratify_,
-                                      self.effects_)
+        resampled_data_sals = self._get_resampled_scaled_data_sals(M, alignment_method)
         if self.boot_stat == 'condwise-scores-centred':
-            boot_stat = utils.mean_center(SM)
-        elif self.boot_stat == 'condwise-scores':
-            boot_stat = SM
+            if self._include_intercept:
+                # M has not yet been mean-centred; centre it now
+                M = utils.mean_center(M)
+            boot_stat = M @ self.data_sals_
         return boot_stat, resampled_data_sals
     
 class NRM(BaseClass):
