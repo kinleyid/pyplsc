@@ -167,7 +167,7 @@ def plot_boot_stat(df, mapping, ax=None, ylabel=None,
 def _subdivide_axes(ax, nrows, ncols):
     from matplotlib.pyplot import subplots
     if ax is None:
-        f, ax = subplots(nrows, ncols, sharex=True, sharey=True, squeeze=False)
+        f, ax = subplots(nrows, ncols, sharex=True, sharey=True, squeeze=False, layout='constrained')
     else:
         f = ax.get_figure()
         subplotspec = ax.get_subplotspec()

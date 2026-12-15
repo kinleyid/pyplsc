@@ -1147,6 +1147,7 @@ class BDA(BaseClass):
         u, s, v = self._svd(M, compute_uv=True)
         """
     def _single_permutation(self, permuted_labels, flips=None, method=None, compute_uv=False):
+        
         if self._test_intercept:
             # Find highest unstratify label level
             flip_level = np.where(~self.stratify_)[0][0]
@@ -1171,8 +1172,10 @@ class BDA(BaseClass):
         if not self._include_intercept:
             M = utils.mean_center(M)
         return self._svd(M, compute_uv=compute_uv)
+        
     def _single_resample(self, resample, alignment_method):
         # Compute stacked cormats within ptpts and then average
+        
         resampled_data = self.data_[resample]
         resampled_label_mat_ = self.label_mat_[resample]
         M = utils.stratified_average(resampled_data,
@@ -1183,7 +1186,9 @@ class BDA(BaseClass):
             boot_stat = M @ self.data_sals_
         if not self._include_intercept:
             M = utils.mean_center(M)
+            
         resampled_data_sals = self._get_resampled_scaled_data_sals(M, alignment_method)
+        
         if self.boot_stat == 'condwise-scores-centred':
             if self._include_intercept:
                 # M has not yet been mean-centred; centre it now

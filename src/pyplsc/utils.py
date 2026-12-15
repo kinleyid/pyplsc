@@ -418,8 +418,10 @@ def _standardize_labels(labels):
     elif not isinstance(labels, pd.DataFrame):
         raise ValueError('Data labels must be pandas DataFrame or numpy array')
     # Convert columns to categorical
-    for col in labels.columns:
-        labels[col] = pd.Categorical(labels[col])
+    prior_order = labels.columns
+    kwargs = {col: pd.Categorical(labels[col]) for col in labels.columns}
+    labels = labels.assign(**kwargs)
+    labels = labels[prior_order]
     # Store frame
     label_frame = labels
     # Create numpy array of integer codes
