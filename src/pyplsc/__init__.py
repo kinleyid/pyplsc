@@ -109,6 +109,7 @@ class BaseClass():
         if not valid_data:
             raise ValueError('data must be a 1- or 2-dimensional numpy array')
         self.data_ = data
+        self.n_var_ = data.shape[1]
     def _setup_labels(self, labels, stratify):
         label_frame, label_mat = utils._standardize_labels(labels)
         if stratify is None:
@@ -171,6 +172,19 @@ class BaseClass():
         # Inverse of decompose
         u, s, v = self.design_sals_, self.singular_vals_, self.data_sals_
         return u * s @ v.T
+    def _pre_decompose(self, verbose=True):
+        if hasattr(self, '_raw_usv'):
+            us, v = self._raw_usv # Rerieve from earlier
+        else:
+            if verbose:
+                print('Decomposing data...', end='')
+            u, s, vT = np.linalg.svd(self.data_, full_matrices=False)
+            if verbose:
+                print('done')
+            us = u @ np.diag(s)
+            v = vT.T
+            self._raw_usv = (us, v) # Store for later
+        return us, v
     def summary(self):
         """
         Summarize the model.
@@ -216,6 +230,7 @@ class BaseClass():
         if lv_idx is None:
             lv_idx = range(self.n_lv_)
         self.design_sals_[:, lv_idx] *= -1
+        self.data_scores_[:, lv_idx] *= -1 # These are just computed once so need to be reversed
         self.design_scores_[:, lv_idx] *= -1 # These are just computed once so need to be reversed
         self.data_sals_[:, lv_idx] *= -1
         self.boot_stat_val_[:, lv_idx] *= -1
@@ -340,7 +355,7 @@ class BaseClass():
         df = pd.concat(lv_subdfs)
         df = df.reset_index(drop=True)
         return df
-    def permute(self, n_perm=5000, return_dist='tabular-wide', n_jobs=1, print_prog=True):
+    def permute(self, n_perm=5000, return_dist='tabular-wide', pre_decompose='auto', n_jobs=1, print_prog=True):
         """
         Perform permutation testing to assess the significance of the latent variables. p values become available after running this method through the :attr:`pvals_` property.
 
@@ -349,13 +364,14 @@ class BaseClass():
         n_perm : int, optional
             Number of permutations t operform. The default is ``5000``.
         return_dist : str, optional
-            If ``True``, permutation samples will be returned as a 2D (n. perms, n. latent vars) array. The default is ``True``.
             Specifies how the permutation distributions of the singular values should be returned, if at all. These are the distributions used for computing :attr:`p_vals_`.
             
             - ``'tabular-wide'`` (default): Returns a data frame in wide format, with a different column per LV and a different row per permutation.
             - ``'tabular-long'``: Returns a data frame in long format with all singular values in a single column.
             - ``'array'``: Returns an array of size (n. permutations, n. LVs).
             - ``'none'``: Do not return the distribution.
+        pre_decompose : bool, optional
+            Specifies whether to submit the original data to singular value decomposition prior to resampling and to resample using the resulting coordinates. This comes with an up-front time and memory cost but can dramatically accelerate permutation, especially when there are many more variables than observations. Default is ``'auto'``, which uses this method if possible.
         n_jobs : int, optional
             Number of parallel jobs to deploy to compute permutations. -1 automatically deploys the maximum number of jobs. The default is ``1``.
         print_prog : bool, optional
@@ -372,13 +388,21 @@ class BaseClass():
         >>> print(mod.pvals_)
         """
         
-        # Plan is to move this into the arguments
+        # Plan is to move this into the arguments one day, when multiple permutation methods are introduced
         method = 'simultaneous'
         
         if not self._fitted:
             raise NotFittedError()
         if n_perm < 1:
             raise ValueError('n_perm must be a positive integer')
+        if pre_decompose == 'auto':
+            if self._has_covariates:
+                pre_decompose = False
+            else:
+                pre_decompose = True
+        if pre_decompose:
+            if self._has_covariates:
+                raise ValueError('pre_decompose must be set to False for models with covariates')
         silent = not print_prog
         # Pre-generate perm_idx
         perms = self._get_permutations(n_perm, n_jobs, silent)
@@ -406,7 +430,7 @@ class BaseClass():
                 pvals[component] = (np.sum(null_dist >= self.singular_vals_[component], axis=0) + 1) / (n_perm + 1)
             """
         elif method == 'simultaneous':
-            self._set_data_to_permute(method)
+            self._set_data_to_permute(method, pre_decompose)
             perm_singvals = get_perm_singvals(perms, desc='permuting')
             '''
             perm_singvals = Parallel(n_jobs=n_jobs)(
@@ -491,7 +515,7 @@ class BaseClass():
         ]
         '''
         return perms
-    def bootstrap(self, n_boot=5000, confint_level=0.95, alignment_method='rotate-design-sals', return_dist='tabular-wide', n_jobs=1, print_prog=True):
+    def bootstrap(self, n_boot=5000, confint_level=0.95, pre_decompose='auto', alignment_method='no-svd', return_dist='tabular-wide', n_jobs=1, print_prog=True):
         """
         Perform (stratified) bootstrap resampling to assess the reliability of the data saliences.
 
@@ -518,6 +542,8 @@ class BaseClass():
             - ``'tabular-pivot'``: Returns the pivot table used to compute the wide format from the long format.
             - ``'array'``: Returns an array of size (n. bootstrap resamples, n. design sals, n. LVs).
             - ``'none'``: Do not return the distribution.
+        pre_decompose : bool, optional
+            Specifies whether to submit the original data to singular value decomposition prior to resampling and to resample using the resulting coordinates. This comes with an up-front time and memory cost but can dramatically accelerate permutation, especially when there are many more variables than observations. Default is ``'auto'``, which uses this method if possible.
         n_jobs : int, optional
             Number of parallel jobs to deploy to compute permutations. -1 automatically deploys the maximum number of jobs. The default is ``1``.
         print_prog : bool, optional
@@ -541,6 +567,14 @@ class BaseClass():
         _check_str_arg('alignment_method',
                         alignment_method,
                         ('rotate-design-sals', 'rotate-data-sals', 'flip-design-sals', 'flip-data-sals', 'no-alignment', 'no-svd'))
+        if pre_decompose == 'auto':
+            if self._has_covariates:
+                pre_decompose = False
+            else:
+                pre_decompose = True
+        if pre_decompose:
+            if self._has_covariates:
+                raise ValueError('pre_decompose must be set to False for models with covariates')
         if return_dist:
             _check_str_arg('return_dist',
                             return_dist,
@@ -554,28 +588,30 @@ class BaseClass():
         # Run bootstraps in parallel
         # Set up container for boot_stat
         boot_stat_dist = []
-        # Set up variables for Welford's algorithm
-        old_mean = np.zeros_like(self.data_sals_)
-        mean = np.zeros_like(self.data_sals_)
-        M2 = np.zeros_like(self.data_sals_)
+        
+        if pre_decompose:
+            US, V = self._pre_decompose(verbose=not silent)
+            self._data_to_resample = US
+            accumulator = utils._RunningCov((US.shape[1], self.n_lv_))
+        else:
+            self._data_to_resample = self.data_
+            accumulator = utils._RunningVar(self.data_sals_.shape)
         results = Parallel(n_jobs=n_jobs, prefer="threads", return_as="generator")(
             delayed(self._single_resample)(boot_idx, alignment_method)
             for boot_idx in boot_idxs
         )
-        count = 0
         for boot_stat, resampled_data_sals in tqdm(results, total=n_boot, desc='Resampling', disable=silent):
             boot_stat_dist.append(boot_stat)
-            # Welford's algorithm
-            count += 1
-            old_mean[:] = mean
-            mean += (resampled_data_sals - old_mean) / count
-            M2 += (resampled_data_sals - old_mean) * (resampled_data_sals - mean)
+            accumulator.add(resampled_data_sals)
         # Compute standard deviations for data saliences to get bootstrap ratios
-        std_data_sals = np.sqrt(M2 / (n_boot - 1))
-        # self.data_sals_z_ = (self.data_sals_ @ np.diag(self.singular_vals_)) / std_data_sals
+        if pre_decompose:
+            C = accumulator.cov()
+            std_data_sals = np.sqrt(np.sum((V @ C) * V, axis=-1)).T
+        else:
+            std_data_sals = accumulator.std()
         self.data_sals_z_ = (self.data_sals_ @ np.diag(self.singular_vals_)) / std_data_sals
         self.data_sals_std_ = std_data_sals
-        # Compute confidence intervals for design saliences
+        # Compute confidence intervals for boot stat
         boot_stats = np.stack(boot_stat_dist)
         alpha = 1 - confint_level
         self.boot_stat_ci_ = np.quantile(boot_stats, [alpha/2, 1 - alpha/2], axis=0)
@@ -914,8 +950,9 @@ class PLSC(BaseClass):
                                    z_transform=self._z_transform)
         self.rank_ = np.linalg.matrix_rank(R)
         self._initial_decomposition(R)
-        self.design_sal_labels_ = self._get_design_sal_labels() # TODO: implement
-        self.design_scores_ = self._get_design_scores() # TODO: implement
+        self.design_sal_labels_ = self._get_design_sal_labels()
+        self.design_scores_ = self._get_design_scores()
+        self.data_scores_ = self.transform()
         # Compute boot stat
         scores = self.transform()
         if self.boot_stat == 'score-covariate-corr':
@@ -977,10 +1014,18 @@ class PLSC(BaseClass):
                                    stratify=self.stratify_,
                                    z_transform=self._z_transform,
                                    do_scale=do_scale)
+        
+        # R = utils.stratified_corrs(data=self._US,
+        #                            covariates=self._covs_to_permute[cov_perm],
+        #                            labels=self.label_mat_,
+        #                            stratify=self.stratify_,
+        #                            z_transform=self._z_transform,
+        #                            do_scale=do_scale)
+        
         return self._svd(R, compute_uv=compute_uv)
     def _single_resample(self, resample, alignment_method):
         # Compute stacked cormats within ptpts and then average
-        resampled_data = self.data_[resample]
+        resampled_data = self._data_to_resample[resample]
         resampled_covs = self.covariates_[resample]
         resampled_label_mat_ = self.label_mat_[resample]
         R = utils.stratified_corrs(data=resampled_data,
@@ -1115,9 +1160,9 @@ class BDA(BaseClass):
         self._initial_decomposition(M)
         self.design_sal_labels_ = self._get_design_sal_labels()
         self.design_scores_ = self._get_design_scores()
+        self.data_scores_ = self.transform()
         # Compute boot stat
-        scores = self.transform()
-        SM = utils.stratified_average(scores,
+        SM = utils.stratified_average(self.data_scores_,
                                       self.label_mat_,
                                       self.stratify_,
                                       self.effects_)
@@ -1126,9 +1171,13 @@ class BDA(BaseClass):
         elif self.boot_stat == 'condwise-scores':
             self.boot_stat_val_ = SM
         return self
-    def _set_data_to_permute(self, method, component=None):
+    def _set_data_to_permute(self, method, pre_decompose, component=None):
         if method == 'simultaneous':
-            self._data_to_permute = self.data_
+            if pre_decompose:
+                US, V = self._pre_decompose()
+                self._data_to_permute = US
+            else:
+                self._data_to_permute = self.data_
         elif method == 'deflate':
             raise NotImplementedError()
             """
@@ -1174,26 +1223,26 @@ class BDA(BaseClass):
         return self._svd(M, compute_uv=compute_uv)
         
     def _single_resample(self, resample, alignment_method):
-        # Compute stacked cormats within ptpts and then average
+        # Compute boot stat
+        US = utils.stratified_average(self.data_scores_[resample],
+                                      self.label_mat_[resample],
+                                      self.stratify_,
+                                      self.effects_)
+        if self.boot_stat == 'condwise-scores':
+            boot_stat = US
+        elif self.boot_stat == 'condwise-scores-centred':
+            boot_stat = utils.mean_center(US)
         
-        resampled_data = self.data_[resample]
-        resampled_label_mat_ = self.label_mat_[resample]
-        M = utils.stratified_average(resampled_data,
-                                     resampled_label_mat_,
+        # Compute data sals
+        M = utils.stratified_average(self._data_to_resample[resample],
+                                     self.label_mat_[resample],
                                      self.stratify_,
                                      self.effects_)
-        if self.boot_stat == 'condwise-scores':
-            boot_stat = M @ self.data_sals_
         if not self._include_intercept:
             M = utils.mean_center(M)
             
         resampled_data_sals = self._get_resampled_scaled_data_sals(M, alignment_method)
         
-        if self.boot_stat == 'condwise-scores-centred':
-            if self._include_intercept:
-                # M has not yet been mean-centred; centre it now
-                M = utils.mean_center(M)
-            boot_stat = M @ self.data_sals_
         return boot_stat, resampled_data_sals
     
 class NRM(BaseClass):
@@ -1284,7 +1333,6 @@ class NRM(BaseClass):
         self._setup_stratification(stratify)
         self.design_sal_labels_ = self._get_design_sal_labels()
         self._setup_contrasts(contrasts, normalize)
-        # Compute within-participant stacked correlation matrices
         M = utils.stratified_average(self.data_,
                                      self.label_mat_,
                                      self.stratify_)
@@ -1293,9 +1341,9 @@ class NRM(BaseClass):
         self.rank_ = None
         self._initial_contrast(M)
         self.design_scores_ = self._get_design_scores()
+        self.data_scores_ = self.transform()
         # Compute boot stat
-        scores = self.transform()
-        SM = utils.stratified_average(scores,
+        SM = utils.stratified_average(self.data_scores_,
                                       self.label_mat_,
                                       self.stratify_)
         if self.boot_stat == 'condwise-scores-centred':
@@ -1310,9 +1358,12 @@ class NRM(BaseClass):
             return norms, contrs/norms
         else:
             return norms
-    def _set_data_to_permute(self, method, component=None):
-        # Not applicable to NRMs
-        self._data_to_permute = self.data_
+    def _set_data_to_permute(self, method, pre_decompose, component=None):
+        if pre_decompose:
+            US, V = self._pre_decompose()
+            self._data_to_permute = US
+        else:
+            self._data_to_permute = self.data_
     def _single_permutation(self, permuted_labels, flips=None, **kwargs):
         if self._test_intercept:
             # Find highest unstratify label level
@@ -1336,7 +1387,7 @@ class NRM(BaseClass):
         return self._apply_contrasts(M, return_contrasts=False)
     def _single_resample(self, resample, alignment_method=None):
         # Apply resample
-        resampled_data = self.data_[resample]
+        resampled_data = self._data_to_resample[resample]
         resampled_label_mat_ = self.label_mat_[resample]
         # Compute cond-wise averages
         M = utils.stratified_average(resampled_data,
@@ -1548,6 +1599,7 @@ class KCons(BDA):
         self._initial_decomposition(M)
         self.design_sal_labels_ = self._get_design_sal_labels()
         self.design_scores_ = self._get_design_scores()
+        self.data_scores_ = self.transform()
         '''
         # Compute boot stat
         scores = self.transform()

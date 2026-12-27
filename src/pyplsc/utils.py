@@ -463,3 +463,42 @@ def get_levels(labels, stratify=None):
         colnames = label_frame.columns[stratify]
         df.columns = colnames
     return df
+
+class _RunningCov:
+    # Welford algorithm for covariance
+    def __init__(self, shape):
+        self.n = 0
+        self.mean = np.zeros(shape)
+        r, c = shape
+        self.M = np.zeros((c, r, r))
+
+    def add(self, x):
+        self.n += 1
+        d1 = x - self.mean
+        self.mean += d1 / self.n
+        d2 = x - self.mean
+        self.M += np.multiply(d1.T[:, :, None], d2.T[:, None, :])
+
+    def cov(self, ddof=1):
+        return self.M / (self.n - ddof)
+
+class _RunningVar:
+    # Welford algorithm for variance
+    def __init__(self, shape):
+        self.n = 0
+        self.mean = np.zeros(shape)
+        self.M2 = np.zeros(shape)
+
+    def add(self, x):
+        self.n += 1
+        d = x - self.mean
+        self.mean += d / self.n
+        self.M2 += d * (x - self.mean)
+
+    def var(self, ddof=1):
+        if self.n <= ddof:
+            return np.full_like(self.mean, np.nan)
+        return np.maximum(self.M2, 0) / (self.n - ddof)  # guard against round-off
+
+    def std(self, ddof=1):
+        return np.sqrt(self.var(ddof))
