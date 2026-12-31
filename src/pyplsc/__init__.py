@@ -86,10 +86,11 @@ class BaseClass():
             if self._has_covariates:
                 self.boot_stat = 'score-covariate-corr'
             else:
-                if self._include_intercept:
-                    self.boot_stat = 'condwise-scores'
-                else:
+                if self.mean_center:
                     self.boot_stat = 'condwise-scores-centred'
+                else:
+                    self.boot_stat = 'condwise-scores'
+                    
     def _reset(self):
         # Reset variables that track whether perm_done and boot_done
         self._perm_done = False
@@ -172,18 +173,23 @@ class BaseClass():
         # Inverse of decompose
         u, s, v = self.design_sals_, self.singular_vals_, self.data_sals_
         return u * s @ v.T
-    def _pre_decompose(self, verbose=True):
-        if hasattr(self, '_raw_usv'):
+    def _pre_decompose(self, data=None, verbose=True):
+        if data is None and hasattr(self, '_raw_usv'):
             us, v = self._raw_usv # Rerieve from earlier
         else:
+            store = False
+            if data is None:
+                data = self.data_
+                store = True
             if verbose:
                 print('Decomposing data...', end='')
-            u, s, vT = np.linalg.svd(self.data_, full_matrices=False)
+            u, s, vT = np.linalg.svd(data, full_matrices=False)
             if verbose:
                 print('done')
             us = u @ np.diag(s)
             v = vT.T
-            self._raw_usv = (us, v) # Store for later
+            if store:
+                self._raw_usv = (us, v) # Store for later
         return us, v
     def summary(self):
         """
@@ -286,7 +292,7 @@ class BaseClass():
         else:
             if self._has_covariates:
                 df = pd.DataFrame({'covariate': self.covariate_names_})
-            elif self._include_intercept:
+            elif not self.mean_center:
                 df = pd.DataFrame({'Placeholder': ['(Intercept)']})
             else:
                 raise ValueError('No stratification by condition, and no intercept.')
@@ -355,14 +361,14 @@ class BaseClass():
         df = pd.concat(lv_subdfs)
         df = df.reset_index(drop=True)
         return df
-    def permute(self, n_perm=5000, return_dist='tabular-wide', pre_decompose='auto', n_jobs=1, print_prog=True):
+    def permute(self, n_perm=5000, return_dist='tabular-wide', permute_covariates=None, permute_labels=None, flip_signs=None, pre_decompose=True, n_jobs=1, print_prog=True):
         """
         Perform permutation testing to assess the significance of the latent variables. p values become available after running this method through the :attr:`pvals_` property.
 
         Parameters
         ----------
         n_perm : int, optional
-            Number of permutations t operform. The default is ``5000``.
+            Number of permutations to operform. The default is ``5000``.
         return_dist : str, optional
             Specifies how the permutation distributions of the singular values should be returned, if at all. These are the distributions used for computing :attr:`p_vals_`.
             
@@ -395,24 +401,33 @@ class BaseClass():
             raise NotFittedError()
         if n_perm < 1:
             raise ValueError('n_perm must be a positive integer')
-        if pre_decompose == 'auto':
-            if self._has_covariates:
-                pre_decompose = False
-            else:
-                pre_decompose = True
-        if pre_decompose:
-            if self._has_covariates:
-                raise ValueError('pre_decompose must be set to False for models with covariates')
+        if permute_covariates is None:
+            permute_covariates = self._has_covariates
+        if permute_covariates and not self._has_covariates:
+            raise ValueError()
+        if permute_labels is None:
+            permute_labels = True
+        if flip_signs is None:
+            if not self._has_covariates:
+                if not self.mean_center:
+                    flip_signs = True
+        if permute_covariates and flip_signs:
+            raise Warning('It does not make sense to flip signs for models with covariates.')
         silent = not print_prog
-        # Pre-generate perm_idx
-        perms = self._get_permutations(n_perm, n_jobs, silent)
+        # Pre-generate permutations
+        perms = self._get_permutations(n_perm=n_perm,
+                                       permute_covariates=permute_covariates,
+                                       permute_labels=permute_labels,
+                                       flip_signs=flip_signs,
+                                       n_jobs=n_jobs,
+                                       silent=silent)
         def get_perm_singvals(perms, desc):
             return Parallel(n_jobs=n_jobs)(
-                delayed(self._single_permutation)(*perm, method=method)
+                delayed(self._single_permutation)(**perm, method=method)
                 for perm in tqdm(perms, desc=desc, disable=silent)
             )
         if method == 'deflate':
-            raise NotImplementedError()
+            raise NotImplementedError() # Will implement this someday
             """
             pvals = np.nan*np.array([0]*self.n_lv_)
             for component in range(self.rank_):
@@ -430,22 +445,11 @@ class BaseClass():
                 pvals[component] = (np.sum(null_dist >= self.singular_vals_[component], axis=0) + 1) / (n_perm + 1)
             """
         elif method == 'simultaneous':
-            self._set_data_to_permute(method, pre_decompose)
+            self._set_data_to_permute(method=method,
+                                      pre_decompose=pre_decompose,
+                                      permute_labels=permute_labels) # PLSC models need to know whether labels are permuted in order to determine whether it's worth scaling so that correlations can be computed as simple dot products
             perm_singvals = get_perm_singvals(perms, desc='permuting')
-            '''
-            perm_singvals = Parallel(n_jobs=n_jobs)(
-                delayed(self._single_permutation)(*perm)
-                for perm in tqdm(perms, desc='Permuting', disable=silent)
-            )
-            '''
             null_dist = np.stack(perm_singvals)
-            '''
-            if isinstance(self, KCons):
-                null_dist = null_dist.max(axis=1)
-                pvals = (np.sum(null_dist.reshape((-1, 1)) >= self.singular_vals_.reshape((1, -1)), axis=0) + 1) / (n_perm + 1)
-            else:
-                pvals = (np.sum(null_dist >= self.singular_vals_, axis=0) + 1) / (n_perm + 1)
-            '''
             pvals = self._compute_pvals(observed=self.singular_vals_,
                                         null_dist=null_dist)
             # Nullify p vals based on the rank of the matrix being decomposed
@@ -470,19 +474,46 @@ class BaseClass():
         n_perm = len(null_dist)
         pvals = (np.sum(null_dist >= observed, axis=0) + 1) / (n_perm + 1)
         return pvals
-    def _get_permutations(self, n_perm, n_jobs, silent):
+    def _get_permutations(self, n_perm, permute_labels, permute_covariates, flip_signs, n_jobs, silent):
+        rng = np.random.default_rng(self.random_state)
+        perms = []
+        # kwargs passed to permutation functions
+        kwargs = dict(labels=self.label_mat_,
+                      permute=self.permute_,
+                      rng=rng)
+        for perm_i in tqdm(range(n_perm), desc='Getting permutations', disable=silent):
+            perm = {}
+            if permute_labels:
+                perm['permuted_labels'] = utils._permute_labels(**kwargs)
+            if permute_covariates:
+                perm['covariate_permutation'] = utils._get_covariate_permutation(**kwargs)
+            if flip_signs:
+                perm['sign_flips'] = utils._get_sign_flips(**kwargs)
+            perms.append(perm)
+        '''
         ss = np.random.SeedSequence(self.random_state)
         child_sequences = ss.spawn(n_perm)
-        '''
-        perms = Parallel(n_jobs=n_jobs)(
-            delayed(utils.cluster_permute)(self.label_mat_,
-                                           self.permute_,
-                                           np.random.default_rng(child_seq),
-                                           return_cov_perm=self._has_covariates,
-                                           return_flips=self._test_intercept)
-            for child_seq in tqdm(child_sequences, desc='Getting permutations', disable=silent)
-        )
-        '''
+        perms = [{} for _ in n_perm]
+        if permute_labels:
+            permuted_labels = Parallel(n_jobs=n_jobs)(
+                delayed(utils._permute_labels)(self.label_mat_,
+                                               self.permute_,
+                                               np.random.default_rng(child_seq))
+                for child_seq in tqdm(child_sequences, desc='Permuting labels', disable=silent)
+            )
+            for perm_i in range(n_perm):
+                perms[perm_i]['permuted_labels'] = permuted_labels[perm_i]
+        if permute_covariates:
+            cov_perms = Parallel(n_jobs=n_jobs)(
+                delayed(utils._get_cov_perm)(self.label_mat_,
+                                             self.permute_,
+                                             np.random.default_rng(child_seq))
+                for child_seq in tqdm(child_sequences, desc='Getting covariate permutations', disable=silent)
+            )
+            for perm_i in range(n_perm):
+                perms[perm_i]['covariate_permutation'] = cov_perms[perm_i]
+        if flip_signs:
+            
         if self._has_covariates:
             perm_func = utils._permute_covariates
             kwargs = {}
@@ -496,6 +527,7 @@ class BaseClass():
                                **kwargs)
             for child_seq in tqdm(child_sequences, desc='Getting permutations', disable=silent)
         )
+        '''
         '''
         rng = np.random.default_rng(self.random_state)
         seeds = rng.integers(0, 2**31, size=n_perm)
@@ -844,8 +876,6 @@ class PLSC(BaseClass):
     """
     _min_unique = 2 # For resampling
     _has_covariates = True
-    _include_intercept = False
-    _test_intercept = False
     _permute_labels = False
     _z_transform = True
     def __init__(self, svd_method='lapack', random_state=None):
@@ -853,23 +883,9 @@ class PLSC(BaseClass):
                          svd_method=svd_method,
                          random_state=random_state)
     def _setup_covariates(self, covariates):
-        if isinstance(covariates, pd.DataFrame):
-            self.covariate_names_ = covariates.columns
-            self.covariates_ = covariates.to_numpy()
-        elif isinstance(covariates, np.ndarray):
-            if covariates.ndim != 2:
-                # Reshape to 2d column vector
-                covariates = covariates.reshape((-1, 1))
-            n_cov = covariates.shape[1]
-            self.covariates_ = covariates
-            self.covariate_names_ = ['cov_%s' % i for i in range(n_cov)]
-        elif isinstance(covariates, pd.Series):
-            self.covariate_names_ = [covariates.name]
-            self.covariates_ = covariates.to_numpy().reshape((-1, 1))
-        else:
-            raise ValueError('Covariates must be a pandas DataFrame or a numpy array')
-        # Convert covariate names to array
-        self.covariate_names_ = np.array(self.covariate_names_)
+        covariates, covariate_names = utils._standardize_covariates(covariates)
+        self.covariates_ = covariates
+        self.covariate_names_ = covariate_names
     def _get_design_scores(self):
         if any(self.stratify_):
             # Scores must be computed per cond
@@ -966,10 +982,26 @@ class PLSC(BaseClass):
                                                            self.label_mat_,
                                                            self.stratify_)
         return self
-    def _set_data_to_permute(self, method, component=None):
+    def _set_data_to_permute(self, method, pre_decompose, permute_labels=False, component=None):
         if method == 'simultaneous':
-            self._data_to_permute = self.data_
-            self._covs_to_permute = self.covariates_
+            if permute_labels:
+                # No use pre-scaling, since different sets of 
+                self._data_to_permute = self.data_
+                self._covs_to_permute = self.covariates_
+            else:
+                # Scale data within permuted level
+                scaled_data = self.data_.copy()
+                scaled_covs = self.covariates_.copy()
+                masks = utils.get_stratified_corr_masks(self.label_mat_, self.stratify_)
+                for mask in masks:
+                    scaled_data[mask] = utils.scale(self.data_[mask])
+                    scaled_covs[mask] = utils.scale(self.covariates_[mask])
+                if pre_decompose:
+                    US, V = self._pre_decompose(scaled_data)
+                    self._data_to_permute = US # scaled_data
+                else:
+                    self._data_to_permute = scaled_data
+                self._covs_to_permute = scaled_covs
         elif method == 'deflate':
             raise NotImplementedError()
             """
@@ -1005,24 +1037,37 @@ class PLSC(BaseClass):
             u, s, v = self._svd(R, compute_uv=True)
             '''
             """
-    def _single_permutation(self, cov_perm, method, compute_uv=False):
+    def _single_permutation(self, permuted_labels=None, covariate_permutation=None, method='simultaneous'):
         # If using deflation method, we'll already have scaled the data and can save time
         do_scale = method != 'deflate'
-        R = utils.stratified_corrs(data=self._data_to_permute,
-                                   covariates=self._covs_to_permute[cov_perm],
+        '''
+        R1 = utils.stratified_corrs(data=self.data_,
+                                   covariates=self.covariates_[cov_perm],
                                    labels=self.label_mat_,
                                    stratify=self.stratify_,
                                    z_transform=self._z_transform,
                                    do_scale=do_scale)
-        
-        # R = utils.stratified_corrs(data=self._US,
-        #                            covariates=self._covs_to_permute[cov_perm],
-        #                            labels=self.label_mat_,
-        #                            stratify=self.stratify_,
-        #                            z_transform=self._z_transform,
-        #                            do_scale=do_scale)
-        
-        return self._svd(R, compute_uv=compute_uv)
+        cov_perm = range(len(self.covariates_))
+        R2 = utils.stratified_corrs_safe(data=self.data_,
+                                        covariates=self.covariates_[cov_perm],
+                                        labels=self.label_mat_,
+                                        stratify=self.stratify_,
+                                        z_transform=self._z_transform,
+                                        do_scale=do_scale)
+        '''
+        if permuted_labels is None:
+            labels = self.label_mat_
+        else:
+            labels = permuted_labels
+        if covariate_permutation is None:
+            covariates = self._covs_to_permute
+        else:
+            covariates = self._covs_to_permute[covariate_permutation]
+        R = utils.stratified_corrs(data=self._data_to_permute,
+                                  covariates=covariates,
+                                  labels=labels,
+                                  stratify=self.stratify_)
+        return self._svd(R, compute_uv=False)
     def _single_resample(self, resample, alignment_method):
         # Compute stacked cormats within ptpts and then average
         resampled_data = self._data_to_resample[resample]
@@ -1067,12 +1112,12 @@ class BDA(BaseClass):
         - ``'lapack'`` (default): use ``numpy.linalg.svd``.
         - ``'randomized'``: use ``sklearn.utils.extmath.randomized_svd``.
     random_state : int, optional
-        Random state of model for reproducible premutation and bootstrap resampling. Passed to ``numpy.random.default_rng`` internally. The default is ``None``.
+        Random state of model for reproducible permutation and bootstrap resampling. Passed to ``numpy.random.default_rng`` internally. The default is ``None``.
     """
     _min_unique = 1 # For resampling
     _has_covariates = False
-    def __init__(self, svd_method='lapack', boot_stat=None, random_state=None, intercept=False):
-        self._include_intercept = self._test_intercept = intercept
+    def __init__(self, svd_method='lapack', boot_stat=None, random_state=None, mean_center=True):
+        self.mean_center = mean_center
         _check_str_arg('boot_stat',
                        boot_stat,
                        (None, 'condwise-scores-centred', 'condwise-scores'))
@@ -1154,7 +1199,7 @@ class BDA(BaseClass):
                                      self.label_mat_,
                                      self.stratify_,
                                      self.effects_)
-        if not self._include_intercept:
+        if self.mean_center:
             M = utils.mean_center(M)
         self.rank_ = np.linalg.matrix_rank(M)
         self._initial_decomposition(M)
@@ -1171,7 +1216,7 @@ class BDA(BaseClass):
         elif self.boot_stat == 'condwise-scores':
             self.boot_stat_val_ = SM
         return self
-    def _set_data_to_permute(self, method, pre_decompose, component=None):
+    def _set_data_to_permute(self, method, pre_decompose, component=None, **kwargs):
         if method == 'simultaneous':
             if pre_decompose:
                 US, V = self._pre_decompose()
@@ -1195,32 +1240,26 @@ class BDA(BaseClass):
                                      self.stratify_)
         u, s, v = self._svd(M, compute_uv=True)
         """
-    def _single_permutation(self, permuted_labels, flips=None, method=None, compute_uv=False):
+    def _single_permutation(self, permuted_labels=None, sign_flips=None, method=None):
         
-        if self._test_intercept:
-            # Find highest unstratify label level
-            flip_level = np.where(~self.stratify_)[0][0]
-            # Flip at highest unstratify level
-            flip_idx = flips[permuted_labels[:, flip_level]]
-            # need to copy so as not to alter original data
-            # data = self.data_.copy()
-            data = self._data_to_permute.copy()
-            # Flip signs
-            # data *= flips
-            # data[flips] *= -1
-            data[flip_idx] *= -1
+        if permuted_labels is None:
+            labels = self.label_mat_
         else:
-            # Skip copying to save resources
-            # data = self.data_
+            labels = permuted_labels
+        
+        if sign_flips is None:
             data = self._data_to_permute
-        # data = self.data_
-        M = utils.stratified_average(data,
-                                     permuted_labels,
-                                     self.stratify_,
-                                     self.effects_)
-        if not self._include_intercept:
+        else:
+            data = self._data_to_permute.copy()
+            data[sign_flips] *= -1
+        
+        M = utils.stratified_average(data=data,
+                                     labels=labels,
+                                     stratify=self.stratify_,
+                                     effects=self.effects_)
+        if self.mean_center:
             M = utils.mean_center(M)
-        return self._svd(M, compute_uv=compute_uv)
+        return self._svd(M, compute_uv=False)
         
     def _single_resample(self, resample, alignment_method):
         # Compute boot stat
@@ -1238,7 +1277,7 @@ class BDA(BaseClass):
                                      self.label_mat_[resample],
                                      self.stratify_,
                                      self.effects_)
-        if not self._include_intercept:
+        if self.mean_center:
             M = utils.mean_center(M)
             
         resampled_data_sals = self._get_resampled_scaled_data_sals(M, alignment_method)
@@ -1261,8 +1300,8 @@ class NRM(BaseClass):
     """
     _min_unique = 1 # For resampling
     _has_covariates = False
-    def __init__(self, boot_stat=None, random_state=None, intercept=False):
-        self._include_intercept = self._test_intercept = intercept
+    def __init__(self, boot_stat=None, random_state=None, mean_center=True):
+        self.mean_center = mean_center
         super().__init__(svd_method=None, boot_stat=boot_stat, random_state=random_state)
     def _setup_contrasts(self, contrasts, normalize):
         # Set contrasts to evaluate.
@@ -1336,7 +1375,7 @@ class NRM(BaseClass):
         M = utils.stratified_average(self.data_,
                                      self.label_mat_,
                                      self.stratify_)
-        if not self._include_intercept:
+        if self.mean_center:
             M = utils.mean_center(M)
         self.rank_ = None
         self._initial_contrast(M)
@@ -1358,33 +1397,33 @@ class NRM(BaseClass):
             return norms, contrs/norms
         else:
             return norms
-    def _set_data_to_permute(self, method, pre_decompose, component=None):
+    def _set_data_to_permute(self, method, pre_decompose, component=None, **kwargs):
         if pre_decompose:
             US, V = self._pre_decompose()
             self._data_to_permute = US
         else:
             self._data_to_permute = self.data_
-    def _single_permutation(self, permuted_labels, flips=None, **kwargs):
-        if self._test_intercept:
-            # Find highest unstratify label level
-            flip_level = np.where(~self.stratify_)[0][0]
-            # Flip at highest unstratify level
-            flip_idx = flips[permuted_labels[:, flip_level]]
-            # need to copy so as not to alter original data
-            data = self.data_.copy()
-            # Flip signs
-            # data *= flips
-            # data[flips] *= -1
-            data[flip_idx] *= -1
+    def _single_permutation(self, permuted_labels=None, sign_flips=None, **kwargs):
+        
+        if permuted_labels is None:
+            labels = self.label_mat_
         else:
-            # Skip copying to save time
-            data = self.data_
-        M = utils.stratified_average(data,
-                                     permuted_labels,
-                                     self.stratify_)
-        if not self._include_intercept:
+            labels = permuted_labels
+        
+        if sign_flips is None:
+            data = self._data_to_permute
+        else:
+            data = self._data_to_permute.copy()
+            data[sign_flips] *= -1
+        
+        M = utils.stratified_average(data=data,
+                                     labels=labels,
+                                     stratify=self.stratify_)
+        if self.mean_center:
             M = utils.mean_center(M)
+            
         return self._apply_contrasts(M, return_contrasts=False)
+    
     def _single_resample(self, resample, alignment_method=None):
         # Apply resample
         resampled_data = self._data_to_resample[resample]
@@ -1393,7 +1432,7 @@ class NRM(BaseClass):
         M = utils.stratified_average(resampled_data,
                                      resampled_label_mat_,
                                      self.stratify_)
-        if not self._include_intercept:
+        if self.mean_center:
             M = utils.mean_center(M)
         # Apply contrasts
         _, resampled_data_sals = self._apply_contrasts(M)

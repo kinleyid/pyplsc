@@ -6,6 +6,7 @@ import itertools
 from pdb import set_trace
 
 def get_design_for_sorted(group_sizes, n_cond=1):
+    # TODO: document
     between = []
     within = []
     participant = []
@@ -23,15 +24,46 @@ def get_design_for_sorted(group_sizes, n_cond=1):
         'participant': pd.Categorical(participant)})
     return design
 
+def corr_within_units(data, covariates, labels, corr_level=None):
+    labels, _ = _standardize_labels(labels)
+    covariates, covariate_names = _standardize_covariates(covariates)
+    n_cov = len(covariate_names)
+    if labels.duplicated().any():
+        # Assume that correlations are computed at the level of replicates that
+        # aren't explicitly labeled
+        grouping_vars = list(labels.columns)
+    else:
+        if corr_level is None:
+            raise ValueError("corr_level must be specified when observations can be uniquely identified by the labels.")
+        grouping_vars = [var for var in labels.columns if var != corr_level]
+    all_Rs = []
+    all_R_labels = []
+    for group_vals, idx in labels.groupby(grouping_vars).indices.items():
+        R = corr(covariates[idx], data[idx])
+        all_Rs.append(R)
+        if len(grouping_vars) == 1:
+            group_vals = [group_vals]
+        R_labels = pd.DataFrame(
+            [dict(zip(grouping_vars, group_vals))] * n_cov
+        )
+        R_labels['covariate'] = covariate_names
+        all_R_labels.append(R_labels)
+        
+    new_labels = pd.concat(all_R_labels)
+    new_data = np.concat(all_Rs)
+    return new_data, new_labels
+        
+
 def scale(M, axis=0):
     return (M - M.mean(axis=axis)) / M.std(axis=axis) / np.sqrt(M.shape[axis])
 
-def corr(covs, data, do_scale=True):
+def corr(covs, data, scale_covs=True, scale_data=True, do_scale=True):
     # Compute a rectangular correlation matrix between data and Y
-    if do_scale:
-        R = scale(covs).T @ scale(data)
-    else:
-        R = covs.T @ data
+    if scale_covs:
+        covs = scale(covs)
+    if scale_data:
+        data = scale(data)
+    R = covs.T @ data
     return R
 
 def mean_center(matrix):
@@ -100,6 +132,78 @@ def stratified_average(data, labels, stratify, effects='all'):
     
     return data
 
+def get_noncorr_levels(stratify):
+    # Correlations are computed at the lowest level
+    corr_level = np.where(~stratify)[0][-1]
+    # All other levels are used to stratify observations
+    noncorr_levels = np.array([True]*len(stratify))
+    noncorr_levels[corr_level] = False
+    return noncorr_levels
+
+def get_stratified_corr_masks(labels, stratify):
+    if len(stratify) == 1: # n. levels == 1
+        masks = [np.arange(len(labels))]
+    else:
+        noncorr_levels = get_noncorr_levels(stratify)
+        unique_labels, label_ids = np.unique(labels[:, noncorr_levels], axis=0, return_inverse=True)
+        masks = [label_ids == label_id for label_id in range(len(unique_labels))]
+    return masks
+
+def corr_safe(covariates, data):
+    n_cov = covariates.shape[1]
+    R = np.corrcoef(covariates, data, rowvar=False)
+    PR = R[:n_cov, n_cov:] # Partial R
+    return PR
+
+def stratified_corrs_safe(data, covariates, labels, stratify, z_transform=True, do_scale=True):
+    # Compute correlations within clusters, and possible average within higher-level clusters
+    if len(stratify) == 1:
+        R_mat = corr_safe(covariates, data)
+    else:
+        masks = get_stratified_corr_masks(labels, stratify)
+        R_list = [corr_safe(covariates[mask], data[mask]) for mask in masks]
+        R_mat = np.stack(R_list)
+        # Update labels matrix to reflect the fact that the covariate level is no longer present
+        noncorr_levels = get_noncorr_levels(stratify)
+        new_stratify = stratify[noncorr_levels]
+        unique_labels = np.unique(labels[:, noncorr_levels], axis=0)
+        new_labels = unique_labels
+        if any(~stratify):
+            if z_transform:
+                z_mat = np.arctanh(R_mat)
+                z_mat = stratified_average(z_mat, new_labels, new_stratify)
+                R_mat = np.tanh(z_mat)
+            else:
+                R_mat = stratified_average(R_mat, new_labels, new_stratify)
+        # Stack such that covariate is represented along first axis
+        R_mat = np.concat(R_mat)
+    return R_mat
+
+def stratified_covs(data, covariates, labels, stratify, z_transform=True, do_scale=True):
+    # Compute correlations within clusters, and possible average within higher-level clusters
+    if len(stratify) == 1:
+        R_mat = covariates.T @ data
+    else:
+        masks = get_stratified_corr_masks(labels, stratify)
+        R_list = [covariates[mask].T @ data[mask] for mask in masks]
+        R_mat = np.stack(R_list)
+        # Update labels matrix to reflect the fact that the covariate level is no longer present
+        noncorr_levels = get_noncorr_levels(stratify)
+        new_stratify = stratify[noncorr_levels]
+        unique_labels = np.unique(labels[:, noncorr_levels], axis=0)
+        new_labels = unique_labels
+        if any(~stratify):
+            labels = np.stack(unique_labels)
+            if z_transform:
+                z_mat = np.arctanh(R_mat)
+                z_mat = stratified_average(z_mat, new_labels, new_stratify)
+                R_mat = np.tanh(z_mat)
+            else:
+                R_mat = stratified_average(R_mat, new_labels, new_stratify)
+        # Stack such that covariate is represented along first axis
+        R_mat = np.concat(R_mat)
+    return R_mat
+
 def stratified_corrs(data, covariates, labels, stratify, z_transform=True, do_scale=True):
     # Compute correlations within clusters, and possible average within higher-level clusters
     assert any(~stratify)
@@ -141,7 +245,7 @@ def stratified_corrs(data, covariates, labels, stratify, z_transform=True, do_sc
     # R_mat = R_mat - R_mat.mean()
     return R_mat
 
-def _permute_covariates(labels, permute, rng):
+def _get_covariate_permutation(labels, permute, rng):
     n_obs, n_levels = labels.shape
     cov_perm = np.arange(n_obs)
     if n_levels == 1:
@@ -161,205 +265,182 @@ def _permute_covariates(labels, permute, rng):
             cov_perm[mask] = cov_perm[mask][perm]
     return (cov_perm,)
 
-def _permute_labels(labels, permute, rng, return_flips=False):
-    permuted_labels = labels.copy()
-    n_obs, n_levels = labels.shape
-
-    # Vectorized row comparisons
-    def rows_equal(arr, row):
-        return np.all(arr == row, axis=1)
-
-    # Permute values within groups
-    def permute_level_within_groups(parent_cols, level_col, child_col=None):
-        """
-        For every unique combination in parent_cols, shuffle the label in
-        level_col (and, when child_col is provided, track its grouping too).
-        Returns updated level_col.
-        """
-        result = level_col.copy()
-        unique_parents, parent_inv = np.unique(parent_cols, axis=0, return_inverse=True)
-        for idx in range(len(unique_parents)):
-            mask = parent_inv == idx
-            if child_col is None:
-                # Lowest level of labels: shuffle individual observations
-                result[mask] = rng.permutation(level_col[mask])
-            else:
-                # Shuffle child-cluster labels
-                sub = np.stack([level_col[mask], child_col[mask]], axis=1)
-                unique_sub, sub_inv = np.unique(sub, axis=0, return_inverse=True)
-                unique_vals = unique_sub[:, 0]
-                perm = rng.permutation(len(unique_vals))
-                result[mask] = unique_vals[perm][sub_inv]
-        return result
-
-    # Level 0 (special case, cannot have a parent level)
-    if permute[0]:
-        if n_levels == 1:
-            depth = 1
-        else:
-            depth = 2 # Labels at this level apply to a child level
-        clusters = labels[:, :depth]
-        unique_clusters, inv = np.unique(clusters, axis=0, return_inverse=True)
-        perm = rng.permutation(len(unique_clusters))
-        permuted_labels[:, 0] = unique_clusters[perm, 0][inv]   # vectorized remap
-
-    # Remaining levels, if any
-    if n_levels > 1:
-        for level in range(1, n_levels):
-            if permute[level]:
-                parent_cols = labels[:, :level] # Observations are not just stratified by the immediate parent level but by all "ancestor" levels (in case of, e.g., repeated condition labels within some higher level of labels)
-                # Is there a child level?
-                if (level + 1) < n_levels:
-                    child_col = labels[:, level + 1]
-                else:
-                    child_col = None
-                permuted_labels[:, level] = permute_level_within_groups(
-                    parent_cols, labels[:, level], child_col
-                )
-
-    out = (permuted_labels,)
-    
-    # Flip to model baseline?
-    if return_flips:
-        # flips = rng.choice([-1, 1], len(permuted_labels))
-        flips = rng.random(len(permuted_labels)) < 0.5
-        out += (flips,)
-
-    return out
-
-'''
-def cluster_permute(labels, permute, rng, return_cov_perm=False, return_flips=False):
-    permuted_labels = labels.copy()
-    n_obs, n_levels = labels.shape
-
-    # Vectorized row comparisons
-    def rows_equal(arr, row):
-        return np.all(arr == row, axis=1)
-
-    # Permute values within groups
-    def permute_level_within_groups(parent_cols, level_col, child_col=None):
-        """
-        For every unique combination in parent_cols, shuffle the label in
-        level_col (and, when child_col is provided, track its grouping too).
-        Returns updated level_col.
-        """
-        result = level_col.copy()
-        unique_parents, parent_inv = np.unique(parent_cols, axis=0, return_inverse=True)
-        for idx in range(len(unique_parents)):
-            mask = parent_inv == idx
-            if child_col is None:
-                # Lowest level of labels: shuffle individual observations
-                result[mask] = rng.permutation(level_col[mask])
-            else:
-                # Shuffle child-cluster labels
-                sub = np.stack([level_col[mask], child_col[mask]], axis=1)
-                unique_sub, sub_inv = np.unique(sub, axis=0, return_inverse=True)
-                unique_vals = unique_sub[:, 0]
-                perm = rng.permutation(len(unique_vals))
-                result[mask] = unique_vals[perm][sub_inv]
-        return result
-
-    # Level 0 (special case, cannot have a parent level)
-    if permute[0]:
-        if n_levels == 1:
-            depth = 1
-        else:
-            depth = 2 # Labels at this level apply to a child level
-        clusters = labels[:, :depth]
-        unique_clusters, inv = np.unique(clusters, axis=0, return_inverse=True)
-        perm = rng.permutation(len(unique_clusters))
-        permuted_labels[:, 0] = unique_clusters[perm, 0][inv]   # vectorized remap
-
-    # Remaining levels, if any
-    if n_levels > 1:
-        for level in range(1, n_levels):
-            if permute[level]:
-                parent_cols = labels[:, :level] # Observations are not just stratified by the immediate parent level but by all "ancestor" levels (in case of, e.g., repeated condition labels within some higher level of labels)
-                # Is there a child level?
-                if (level + 1) < n_levels:
-                    child_col = labels[:, level + 1]
-                else:
-                    child_col = None
-                permuted_labels[:, level] = permute_level_within_groups(
-                    parent_cols, labels[:, level], child_col
-                )
-
-    # Permute covariates?
-    out = (permuted_labels,)
-    if return_cov_perm:
-        cov_perm = np.arange(n_obs)
-        if n_levels == 1:
-            # No stratification, just shuffle
-            cov_perm = rng.permutation(n_obs)
-        else:
-            # Shuffle within clusters
-            level = n_levels - 1
-            parent_cols = labels[:, :level]
-            _, parent_inv = np.unique(parent_cols, axis=0, return_inverse=True)
-            for idx in range(parent_inv.max() + 1):
-                mask = parent_inv == idx
-                cov_perm[mask] = cov_perm[mask][rng.permutation(mask.sum())]
-        out += (cov_perm,)
-    
-    # Flip to model baseline?
-    if return_flips:
-        # flips = rng.choice([-1, 1], len(permuted_labels))
-        flips = rng.random(len(permuted_labels)) < 0.5
-        out += (flips,)
-
-    return out
-'''
-'''
-def cluster_permute_index(labels, permute, rng, return_flips=False):
-    """
-    Returns a single permutation index `idx` of shape (n_obs,) that can be
-    applied to an entire design matrix -- e.g.
-        full_design = np.hstack([labels, covariates])
-        full_design[idx]
-    -- to jointly shuffle condition labels and covariates.
-
-    Semantics: find the deepest (finest) level flagged True in `permute`.
-    That's the granularity at which whole rows get exchanged -- i.e. an
-    observation's label(s) at that level and below, plus its covariates,
-    move together as a unit. Strata are formed from any *ancestor* levels
-    (indices < deepest) that are NOT flagged for permutation, so rows are
-    only exchanged within groups that must stay intact (e.g. subject,
-    or a higher-level grouping you don't want to test).
-
-    Caveat: this can't reproduce coarse-level relabeling where a label is
-    reassigned to unequal-sized child-clusters while their covariates and
-    finer labels stay attached to their original rows -- that requires
-    per-column permutations, not one shared row index. Use the original
-    cluster_permute for that case.
-    """
-    n_obs, n_levels = labels.shape
-    idx = np.arange(n_obs)
-
-    permute_levels = [lvl for lvl, p in enumerate(permute) if p]
-    if not permute_levels:
-        out = (idx,)
-        if return_flips:
-            out += (rng.random(n_obs) < 0.5,)
-        return out
-
-    deepest = max(permute_levels)
-
-    # Ancestor levels above `deepest` that must stay fixed define the strata
-    fixed_levels = [lvl for lvl in range(deepest) if not permute[lvl]]
-    if fixed_levels:
-        strata_cols = labels[:, fixed_levels]
-        _, strata_inv = np.unique(strata_cols, axis=0, return_inverse=True)
+def _get_sign_flips(labels, permute, rng):
+    if ~permute.any():
+        # If there is no random level, permute at observation level
+        flips = rng.random(len(labels)) < 0.5
     else:
-        strata_inv = np.zeros(n_obs, dtype=int)
+        # Flip at highest random level, where observations are assumed to be independent
+        flip_level = np.where(~permute)[0][0]
+        unique_labels, inv = np.unique(labels[:, flip_level], return_inverse=True)
+        labelwise_flips = rng.random(len(unique_labels)) < 0.5
+        flips = labelwise_flips[inv]
+    return flips
 
-    for s in np.unique(strata_inv):
-        mask = strata_inv == s
-        idx[mask] = idx[mask][rng.permutation(mask.sum())]
+'''
+def _permute_labels_new(labels, permute, rng, structure_spec):
+    
+    # To understand this function, suppose we are evaluating a fixed effect
+    # of educational program, and we've collected test scores from various
+    # students taught by various teachers at various schools. The label
+    # hierarchy is [School > Program > Teacher > Pupil] (if different teachers
+    # at the same school use different educational programs). Our goal is to
+    # shuffle program labels knowing that different schools have different
+    # numbers of teachers and different teachers teach different numbers of
+    # pupils.
+    
+    permuted_labels = labels.copy()
+    n_levels = len(structure_spec)
+    
+    for level in range(n_levels):
+        if permute[level]:
+            # Suppose that "level" corresponds to the Program level.
+            # Observations at this level are grouped by School and we want to
+            # shuffle Program labels within Schools. This accounts for the
+            # random effect of School.
+            parent_cols = labels[:, :level]
+            unique_parents, parent_inv = np.unique(parent_cols, axis=0, return_inverse=True)
+            parent_masks = [parent_inv == idx for idx in range(len(unique_parents))]
+            
+            cols_to_permute = structure_spec[level]
+            
+            for mask in parent_masks:
+                # Now we are looking at a single school
+                if level == (n_levels - 1):
+                    # If there is no lower-level label, this would be like if
+                    # we just had the average test score per program per
+                    # school. In this case, just shuffle the programs.
+                    perm = rng.permutation(mask.sum())
+                    permuted_labels[mask, cols_to_permute] = labels[mask, cols_to_permute][perm]
+                else:
+                    # If there is a lower-level label, this would be like if
+                    # we had test scores per student and we want to permute
+                    # which teacher is using which program. Thus we will create
+                    # a program:teacher mapping and shuffle the program labels
+                    mapping, locs = np.unique(labels[mask, level:(level+2)], # This gets the current level and the next level down
+                                              axis=0, return_inverse=True)
+                    labels_to_permute = mapping[:, 0]
+                    perm = rng.permutation(len(labels_to_permute))
+                    permuted_labels[mask, level] = labels_to_permute[perm][locs]
+    
+    return permuted_labels        
+'''
 
-    out = (idx,)
+def _permute_labels(labels, permute, rng):
+    
+    # To understand this function, suppose we are evaluating a fixed effect
+    # of educational program, and we've collected test scores from various
+    # students taught by various teachers at various schools. The label
+    # hierarchy is [School > Program > Teacher > Pupil] (if different teachers
+    # at the same school use different educational programs). Our goal is to
+    # shuffle program labels knowing that different schools have different
+    # numbers of teachers and different teachers teach different numbers of
+    # pupils.
+    
+    permuted_labels = labels.copy()
+    n_levels = labels.shape[1]
+    
+    for level in range(n_levels):
+        if permute[level]:
+            # Suppose that "level" corresponds to the Program level.
+            # Observations at this level are grouped by School and we want to
+            # shuffle Program labels within Schools. This accounts for the
+            # random effect of School.
+            parent_cols = labels[:, :level]
+            unique_parents, parent_inv = np.unique(parent_cols, axis=0, return_inverse=True)
+            group_masks = [parent_inv == idx for idx in range(len(unique_parents))]
+            for mask in group_masks:
+                # Now we are looking at a single school
+                if level == (n_levels - 1):
+                    # If there is no lower-level label, this would be like if
+                    # we just had the average test score per program per
+                    # school. In this case, just shuffle the programs.
+                    perm = rng.permutation(mask.sum())
+                    permuted_labels[mask, level] = labels[mask, level][perm]
+                else:
+                    # If there is a lower-level label, this would be like if
+                    # we had test scores per student and we want to permute
+                    # which teacher is using which program. Thus we will create
+                    # a program:teacher mapping and shuffle the program labels
+                    mapping, locs = np.unique(labels[mask, level:(level+2)], # This gets the current level and the next level down
+                                              axis=0, return_inverse=True)
+                    labels_to_permute = mapping[:, 0]
+                    perm = rng.permutation(len(labels_to_permute))
+                    permuted_labels[mask, level] = labels_to_permute[perm][locs]
+    
+    return permuted_labels
+'''
+def _permute_labels(labels, permute, rng, return_flips=False):
+    
+    permuted_labels = labels.copy()
+    n_obs, n_levels = labels.shape
+    
+    # Permute values within groups
+    def permute_level_within_groups(parent_cols, level_col, child_col=None):
+        """
+        For every unique combination in parent_cols, shuffle the label in
+        level_col (and, when child_col is provided, track its grouping too).
+        Returns updated level_col.
+        """
+        result = level_col.copy()
+        unique_parents, parent_inv = np.unique(parent_cols, axis=0, return_inverse=True)
+        for idx in range(len(unique_parents)):
+            mask = parent_inv == idx
+            if child_col is None:
+                # Lowest level of labels: shuffle individual observations
+                result[mask] = rng.permutation(level_col[mask])
+            else:
+                # Shuffle child-cluster labels
+                sub = np.stack([level_col[mask], child_col[mask]], axis=1)
+                unique_sub, sub_inv = np.unique(sub, axis=0, return_inverse=True)
+                unique_vals = unique_sub[:, 0]
+                perm = rng.permutation(len(unique_vals))
+                result[mask] = unique_vals[perm][sub_inv]
+        return result
+
+    level = 0
+    # Highest level is a special case since it cannot have a parent level
+    # Paradigmatic case here is shuffling between-subject labels
+    if permute[level]:
+        # Do these labels apply to a child level?
+        if n_levels == 1:
+            # No---can do a simple shuffle
+            perm = rng.permutation(n_obs)
+            permuted_labels[:, level] = labels[perm, level]
+        else:
+            # Yes---we have to account for the fact that child labels might be
+            # repeated. 
+            depth = 2 # Labels at this level apply to a child level
+            # There could be multiple observations 
+            labels_and_children = labels[:, :depth]
+            # Get mapping from 
+            mapping, inv = np.unique(labels_and_children, axis=0, return_inverse=True)
+            labels_to_perm = mapping[:, 0] # First column is the 
+            perm = rng.permutation(len(labels_to_perm))
+            permuted_labels[:, 0] = labels_to_perm[perm][inv]   # vectorized remap
+
+    # Remaining levels, if any
+    if n_levels > 1:
+        for level in range(1, n_levels):
+            if permute[level]:
+                parent_cols = labels[:, :level] # Observations are not just stratified by the immediate parent level but by all "ancestor" levels (in case of, e.g., repeated condition labels within some higher level of labels)
+                # Is there a child level?
+                if (level + 1) < n_levels:
+                    child_col = labels[:, level + 1]
+                else:
+                    child_col = None
+                permuted_labels[:, level] = permute_level_within_groups(
+                    parent_cols, labels[:, level], child_col
+                )
+
+    out = (permuted_labels,)
+    
+    # Flip to model baseline?
     if return_flips:
-        flips = rng.random(n_obs) < 0.5
+        # flips = rng.choice([-1, 1], len(permuted_labels))
+        flips = rng.random(len(permuted_labels)) < 0.5
         out += (flips,)
+
     return out
 '''
 
@@ -428,6 +509,24 @@ def _standardize_labels(labels):
     mat_cols = [labels[col].cat.codes for col in labels.columns]
     label_mat = np.stack(mat_cols).T
     return label_frame, label_mat
+
+def _standardize_covariates(covariates):
+    if isinstance(covariates, pd.DataFrame):
+        covariate_names = covariates.columns
+        covariates = covariates.to_numpy()
+    elif isinstance(covariates, np.ndarray):
+        if covariates.ndim != 2:
+            # Reshape to 2d column vector
+            covariates = covariates.reshape((-1, 1))
+        n_cov = covariates.shape[1]
+        covariate_names = ['cov_%s' % i for i in range(n_cov)]
+        covariates = covariates
+    elif isinstance(covariates, pd.Series):
+        covariate_names = [covariates.name]
+        covariates = covariates.to_numpy().reshape((-1, 1))
+    else:
+        raise ValueError('Covariates must be a pandas DataFrame or Series, or a numpy array')
+    return covariates, covariate_names
 
 def _standardize_stratify(stratify, label_frame):
     if stratify is None:
